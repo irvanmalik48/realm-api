@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"runtime"
 	"runtime/metrics"
+	"sync"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
@@ -17,6 +18,22 @@ import (
 )
 
 var startTime = time.Now()
+
+const (
+	// maxStreamLifetime bounds each SSE connection; EventSource clients reconnect on their own.
+	maxStreamLifetime = 15 * time.Minute
+	streamTickTimeout = 2 * time.Second
+)
+
+var (
+	streamsDone     = make(chan struct{})
+	streamsDoneOnce sync.Once
+)
+
+// CloseStreams ends every open telemetry SSE stream so server shutdown is not held open.
+func CloseStreams() {
+	streamsDoneOnce.Do(func() { close(streamsDone) })
+}
 
 type HealthResponse struct {
 	Status        string `json:"status"`
@@ -154,29 +171,37 @@ func (h *HealthHandler) Stream(c *fiber.Ctx) error {
 	c.Context().SetBodyStreamWriter(fasthttp.StreamWriter(func(w *bufio.Writer) {
 		ticker := time.NewTicker(1 * time.Second)
 		defer ticker.Stop()
+		lifetime := time.NewTimer(maxStreamLifetime)
+		defer lifetime.Stop()
 
-		// Send initial telemetry payload immediately
-		initial := h.collectTelemetry(context.Background())
-		if data, err := json.Marshal(initial); err == nil {
+		send := func() bool {
+			ctx, cancel := context.WithTimeout(context.Background(), streamTickTimeout)
+			defer cancel()
+			data, err := json.Marshal(h.collectTelemetry(ctx))
+			if err != nil {
+				return false
+			}
 			if _, err := fmt.Fprintf(w, "event: telemetry\ndata: %s\n\n", data); err != nil {
-				return
+				return false
 			}
-			if err := w.Flush(); err != nil {
-				return
-			}
+			return w.Flush() == nil
 		}
 
-		for range ticker.C {
-			current := h.collectTelemetry(context.Background())
-			data, err := json.Marshal(current)
-			if err != nil {
+		// Send initial telemetry payload immediately
+		if !send() {
+			return
+		}
+
+		for {
+			select {
+			case <-streamsDone:
 				return
-			}
-			if _, err := fmt.Fprintf(w, "event: telemetry\ndata: %s\n\n", data); err != nil {
+			case <-lifetime.C:
 				return
-			}
-			if err := w.Flush(); err != nil {
-				return
+			case <-ticker.C:
+				if !send() {
+					return
+				}
 			}
 		}
 	}))
