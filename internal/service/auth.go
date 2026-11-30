@@ -8,32 +8,50 @@ import (
 	"errors"
 	"fmt"
 	"image/png"
+	"log"
 	"net/mail"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/pquerna/otp/totp"
-	"golang.org/x/crypto/bcrypt"
 	"github.com/irvanmalik48/realm-api/internal/auth"
 	"github.com/irvanmalik48/realm-api/internal/model"
 	"github.com/irvanmalik48/realm-api/internal/repository"
+	"github.com/pquerna/otp"
+	"github.com/pquerna/otp/totp"
+	"golang.org/x/crypto/bcrypt"
 )
 
 var (
-	ErrInvalidCredentials = errors.New("invalid email/username or password")
-	ErrInvalidEmail       = errors.New("invalid email address format")
-	ErrInvalidUsername    = errors.New("username must be 3-30 characters (alphanumeric and underscores only)")
-	ErrPasswordTooShort   = errors.New("password must be at least 8 characters long")
-	ErrPasswordTooLong    = errors.New("password must not exceed 72 characters")
-	ErrFullNameRequired   = errors.New("full name must be between 2 and 100 characters")
-	ErrUsernameTaken      = errors.New("username is already taken")
-	ErrCurrentPasswordReq = errors.New("current password is required to change password")
-	ErrCurrentPasswordBad = errors.New("incorrect current password")
-	ErrDatabaseUnavailable = errors.New("database repository unavailable")
+	ErrInvalidCredentials   = errors.New("invalid email/username or password")
+	ErrInvalidEmail         = errors.New("invalid email address format")
+	ErrInvalidUsername      = errors.New("username must be 3-30 characters (alphanumeric and underscores only)")
+	ErrPasswordTooShort     = errors.New("password must be at least 8 characters long")
+	ErrPasswordTooLong      = errors.New("password must not exceed 72 characters")
+	ErrFullNameRequired     = errors.New("full name must be between 2 and 100 characters")
+	ErrUsernameTaken        = errors.New("username is already taken")
+	ErrCurrentPasswordReq   = errors.New("current password is required to change password")
+	ErrCurrentPasswordBad   = errors.New("incorrect current password")
+	ErrDatabaseUnavailable  = errors.New("database repository unavailable")
 	ErrUnverifiedOAuthEmail = errors.New("unverified email from OAuth provider cannot be used for authentication")
 	ErrAccountDeactivated   = errors.New("user account has been deactivated")
+
+	// ErrOAuthEmailConflict is returned when a social login's email matches an existing password account.
+	// The owner must sign in with their password and link the provider from settings instead.
+	ErrOAuthEmailConflict = errors.New("an account with this email already exists; sign in with your password and link this provider from settings")
+
+	Err2FASessionInvalid   = errors.New("session expired or invalid; please log in again")
+	Err2FANotActive        = errors.New("two-factor authentication is not active for this account")
+	Err2FAInvalidCode      = errors.New("invalid verification code or recovery code")
+	Err2FATooManyAttempts  = errors.New("too many verification attempts; please wait a few minutes and try again")
+	Err2FAAlreadyEnabled   = errors.New("two-factor authentication is already enabled; disable it before setting it up again")
+	Err2FANoPendingSecret  = errors.New("no 2fa secret found; please initiate setup first")
+	Err2FASetupCodeInvalid = errors.New("invalid verification code; please check your authenticator app and try again")
+	Err2FANotEnabled       = errors.New("two-factor authentication is not currently enabled")
+	Err2FADisableDenied    = errors.New("invalid confirmation code or password")
+	ErrSessionRequired     = errors.New("an authenticated session is required")
 )
 
 // Precomputed valid bcrypt hash used to prevent timing attacks when a user is not found
@@ -46,10 +64,16 @@ var (
 
 var usernameRegex = regexp.MustCompile(`^[a-zA-Z0-9_]{3,30}$`)
 
+const (
+	twoFactorChallengeTTL   = 5 * time.Minute
+	twoFactorAttemptsPerMin = 5
+)
+
 type AuthService interface {
 	Register(ctx context.Context, input model.RegisterInput) (*model.AuthResponse, error)
 	Login(ctx context.Context, input model.LoginInput) (*model.AuthResponse, error)
 	HandleOAuthLogin(ctx context.Context, userInfo *OAuthUserInfo) (*model.AuthResponse, error)
+	ResolveOAuthUser(ctx context.Context, userInfo *OAuthUserInfo) (*model.User, error)
 	GetProfile(ctx context.Context, userID uuid.UUID) (*model.UserDTO, error)
 	UpdateProfile(ctx context.Context, userID uuid.UUID, input model.UpdateProfileInput) (*model.UserDTO, error)
 	SetPassword(ctx context.Context, userID uuid.UUID, input model.SetPasswordInput) error
@@ -60,19 +84,30 @@ type AuthService interface {
 	Enable2FA(ctx context.Context, userID uuid.UUID, code, secret string) (*model.Enable2FAResponse, error)
 	Disable2FA(ctx context.Context, userID uuid.UUID, code, password string) error
 	Verify2FA(ctx context.Context, tempToken, code string) (*model.AuthResponse, error)
+	// IssueSessionForUser creates a fresh login session for an already-authenticated user (OAuth exchange).
+	IssueSessionForUser(ctx context.Context, userID uuid.UUID) (*model.AuthResponse, error)
+	// Logout revokes the caller's current session.
+	Logout(ctx context.Context, userID uuid.UUID, sessionID string) error
+	// LogoutOthers revokes every session of the user except the given one (pass "" to revoke all).
+	LogoutOthers(ctx context.Context, userID uuid.UUID, exceptSessionID string) error
 }
 
 type authService struct {
-	userRepo  repository.UserRepository
-	pasetoSvc auth.PasetoService
-	tokenTTL  time.Duration
+	userRepo     repository.UserRepository
+	pasetoSvc    auth.PasetoService
+	attempts     *auth.TokenRateLimiter
+	totpReplay   map[uuid.UUID]uint64
+	tokenTTL     time.Duration
+	totpReplayMu sync.Mutex
 }
 
 func NewAuthService(userRepo repository.UserRepository, pasetoSvc auth.PasetoService) AuthService {
 	return &authService{
-		userRepo:  userRepo,
-		pasetoSvc: pasetoSvc,
-		tokenTTL:  7 * 24 * time.Hour,
+		userRepo:   userRepo,
+		pasetoSvc:  pasetoSvc,
+		tokenTTL:   7 * 24 * time.Hour,
+		attempts:   auth.NewTokenRateLimiter(),
+		totpReplay: make(map[uuid.UUID]uint64),
 	}
 }
 
@@ -85,6 +120,48 @@ func (s *authService) getConnectedAccounts(ctx context.Context, userID uuid.UUID
 		return nil
 	}
 	return accts
+}
+
+// issueSession creates a server-side session row and the matching PASETO token.
+func (s *authService) issueSession(ctx context.Context, user *model.User) (string, error) {
+	token, sessionID, expiresAt, err := s.pasetoSvc.IssueSessionToken(user, s.tokenTTL)
+	if err != nil {
+		return "", fmt.Errorf("failed to generate token: %w", err)
+	}
+	if err := s.userRepo.CreateSession(ctx, sessionID, user.ID, expiresAt); err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
+// successResponse builds a full login response, or a 2FA challenge if the account requires it.
+func (s *authService) loginResponse(ctx context.Context, user *model.User, message string) (*model.AuthResponse, error) {
+	accounts := s.getConnectedAccounts(ctx, user.ID)
+
+	if user.TwoFactorEnabled {
+		tempToken, err := s.pasetoSvc.Generate2FATempToken(user, twoFactorChallengeTTL)
+		if err != nil {
+			return nil, fmt.Errorf("failed to generate 2fa challenge token: %w", err)
+		}
+		return &model.AuthResponse{
+			Status:            "2fa_required",
+			Message:           "Two-factor authentication verification required",
+			TwoFactorRequired: true,
+			TempToken:         tempToken,
+			User:              user.ToDTOWithAccounts(accounts),
+		}, nil
+	}
+
+	token, err := s.issueSession(ctx, user)
+	if err != nil {
+		return nil, err
+	}
+	return &model.AuthResponse{
+		Status:  "success",
+		Message: message,
+		Token:   token,
+		User:    user.ToDTOWithAccounts(accounts),
+	}, nil
 }
 
 func (s *authService) Register(ctx context.Context, input model.RegisterInput) (*model.AuthResponse, error) {
@@ -130,6 +207,7 @@ func (s *authService) Register(ctx context.Context, input model.RegisterInput) (
 		PasswordHash: &hashStr,
 		AvatarURL:    input.AvatarURL,
 		Provider:     "local",
+		IsActive:     true,
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
@@ -138,10 +216,10 @@ func (s *authService) Register(ctx context.Context, input model.RegisterInput) (
 		return nil, err
 	}
 
-	// 4. Generate PASETO Bearer Token
-	token, err := s.pasetoSvc.GenerateToken(user, s.tokenTTL)
+	// 4. Generate PASETO Bearer Token backed by a server-side session
+	token, err := s.issueSession(ctx, user)
 	if err != nil {
-		return nil, fmt.Errorf("failed to generate token: %w", err)
+		return nil, err
 	}
 
 	return &model.AuthResponse{
@@ -171,10 +249,6 @@ func (s *authService) Login(ctx context.Context, input model.LoginInput) (*model
 		return nil, err
 	}
 
-	if !user.IsActive {
-		return nil, ErrAccountDeactivated
-	}
-
 	if user.PasswordHash == nil || *user.PasswordHash == "" {
 		_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(input.Password))
 		return nil, ErrInvalidCredentials
@@ -184,43 +258,35 @@ func (s *authService) Login(ctx context.Context, input model.LoginInput) (*model
 		return nil, ErrInvalidCredentials
 	}
 
-	accounts := s.getConnectedAccounts(ctx, user.ID)
-
-	if user.TwoFactorEnabled {
-		tempToken, err := s.pasetoSvc.Generate2FATempToken(user, 5*time.Minute)
-		if err != nil {
-			return nil, fmt.Errorf("failed to generate 2fa challenge token: %w", err)
-		}
-
-		return &model.AuthResponse{
-			Status:            "2fa_required",
-			Message:           "Two-factor authentication verification required",
-			TwoFactorRequired: true,
-			TempToken:         tempToken,
-			User:              user.ToDTOWithAccounts(accounts),
-		}, nil
+	// Only reveal the deactivated state to someone who proved knowledge of the password
+	if !user.IsActive {
+		return nil, ErrAccountDeactivated
 	}
 
-	token, err := s.pasetoSvc.GenerateToken(user, s.tokenTTL)
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate token: %w", err)
-	}
-
-	return &model.AuthResponse{
-		Status:  "success",
-		Message: "Login successful",
-		Token:   token,
-		User:    user.ToDTOWithAccounts(accounts),
-	}, nil
+	return s.loginResponse(ctx, user, "Login successful")
 }
 
 func (s *authService) HandleOAuthLogin(ctx context.Context, userInfo *OAuthUserInfo) (*model.AuthResponse, error) {
+	user, message, err := s.resolveOAuthUser(ctx, userInfo)
+	if err != nil {
+		return nil, err
+	}
+	return s.loginResponse(ctx, user, message)
+}
+
+// ResolveOAuthUser finds, links or creates the account for a verified OAuth identity without issuing a session.
+func (s *authService) ResolveOAuthUser(ctx context.Context, userInfo *OAuthUserInfo) (*model.User, error) {
+	user, _, err := s.resolveOAuthUser(ctx, userInfo)
+	return user, err
+}
+
+func (s *authService) resolveOAuthUser(ctx context.Context, userInfo *OAuthUserInfo) (*model.User, string, error) {
 	if s.userRepo == nil {
-		return nil, errors.New("database user repository unavailable")
+		return nil, "", ErrDatabaseUnavailable
 	}
 
 	if !userInfo.EmailVerified {
-		return nil, ErrUnverifiedOAuthEmail
+		return nil, "", ErrUnverifiedOAuthEmail
 	}
 
 	var avatarPtr *string
@@ -232,7 +298,7 @@ func (s *authService) HandleOAuthLogin(ctx context.Context, userInfo *OAuthUserI
 	user, err := s.userRepo.GetByOAuthAccount(ctx, userInfo.Provider, userInfo.ProviderID)
 	if err == nil && user != nil {
 		if !user.IsActive {
-			return nil, ErrAccountDeactivated
+			return nil, "", ErrAccountDeactivated
 		}
 		// Update avatar if provided
 		if userInfo.AvatarURL != "" && (user.AvatarURL == nil || *user.AvatarURL == "") {
@@ -251,25 +317,24 @@ func (s *authService) HandleOAuthLogin(ctx context.Context, userInfo *OAuthUserI
 			CreatedAt:  time.Now().UTC(),
 		})
 
-		token, err := s.pasetoSvc.GenerateToken(user, s.tokenTTL)
-		if err != nil {
-			return nil, err
-		}
-		accounts := s.getConnectedAccounts(ctx, user.ID)
-		return &model.AuthResponse{
-			Status:  "success",
-			Message: "OAuth login successful",
-			Token:   token,
-			User:    user.ToDTOWithAccounts(accounts),
-		}, nil
+		return user, "OAuth login successful", nil
+	}
+	if err != nil && !errors.Is(err, repository.ErrUserNotFound) {
+		return nil, "", err
 	}
 
-	// 2. Try finding by email to link account
+	// 2. Try finding by email. Auto-linking is only safe when the existing account's email
+	// was itself proven by a verified OAuth identity; local registrations never verify email,
+	// so linking to them would let an attacker pre-register a victim's address.
 	user, err = s.userRepo.GetByEmail(ctx, userInfo.Email)
 	if err == nil && user != nil {
 		if !user.IsActive {
-			return nil, ErrAccountDeactivated
+			return nil, "", ErrAccountDeactivated
 		}
+		if !s.emailProvenByOAuth(ctx, user) {
+			return nil, "", ErrOAuthEmailConflict
+		}
+
 		oauthAcct := &model.OAuthAccount{
 			ID:         uuid.New(),
 			UserID:     user.ID,
@@ -279,25 +344,20 @@ func (s *authService) HandleOAuthLogin(ctx context.Context, userInfo *OAuthUserI
 			AvatarURL:  avatarPtr,
 			CreatedAt:  time.Now().UTC(),
 		}
-		_ = s.userRepo.LinkOAuthAccount(ctx, oauthAcct)
+		if err := s.userRepo.LinkOAuthAccount(ctx, oauthAcct); err != nil {
+			return nil, "", err
+		}
 
 		if user.AvatarURL == nil || *user.AvatarURL == "" {
-			user.AvatarURL = &userInfo.AvatarURL
+			user.AvatarURL = avatarPtr
 			user.UpdatedAt = time.Now().UTC()
 			_ = s.userRepo.Update(ctx, user)
 		}
 
-		token, err := s.pasetoSvc.GenerateToken(user, s.tokenTTL)
-		if err != nil {
-			return nil, err
-		}
-		accounts := s.getConnectedAccounts(ctx, user.ID)
-		return &model.AuthResponse{
-			Status:  "success",
-			Message: "OAuth login successful",
-			Token:   token,
-			User:    user.ToDTOWithAccounts(accounts),
-		}, nil
+		return user, "OAuth login successful", nil
+	}
+	if err != nil && !errors.Is(err, repository.ErrUserNotFound) {
+		return nil, "", err
 	}
 
 	// 3. Register new user from OAuth info
@@ -337,12 +397,13 @@ func (s *authService) HandleOAuthLogin(ctx context.Context, userInfo *OAuthUserI
 		AvatarURL:    avatarPtr,
 		Provider:     userInfo.Provider,
 		ProviderID:   &userInfo.ProviderID,
+		IsActive:     true,
 		CreatedAt:    now,
 		UpdatedAt:    now,
 	}
 
 	if err := s.userRepo.Create(ctx, newUser); err != nil {
-		return nil, fmt.Errorf("failed to create oauth user: %w", err)
+		return nil, "", fmt.Errorf("failed to create oauth user: %w", err)
 	}
 
 	// Also link in oauth accounts table
@@ -357,19 +418,64 @@ func (s *authService) HandleOAuthLogin(ctx context.Context, userInfo *OAuthUserI
 	}
 	_ = s.userRepo.LinkOAuthAccount(ctx, oauthAcct)
 
-	token, err := s.pasetoSvc.GenerateToken(newUser, s.tokenTTL)
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate token: %w", err)
+	return newUser, "OAuth registration successful", nil
+}
+
+// emailProvenByOAuth reports whether one of the user's linked OAuth identities carries the account email.
+func (s *authService) emailProvenByOAuth(ctx context.Context, user *model.User) bool {
+	for _, acct := range s.getConnectedAccounts(ctx, user.ID) {
+		if acct.Email != nil && strings.EqualFold(strings.TrimSpace(*acct.Email), strings.TrimSpace(user.Email)) {
+			return true
+		}
 	}
+	return false
+}
 
-	accounts := s.getConnectedAccounts(ctx, newUser.ID)
+func (s *authService) IssueSessionForUser(ctx context.Context, userID uuid.UUID) (*model.AuthResponse, error) {
+	if s.userRepo == nil {
+		return nil, ErrDatabaseUnavailable
+	}
+	user, err := s.userRepo.GetByID(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if !user.IsActive {
+		return nil, ErrAccountDeactivated
+	}
+	return s.loginResponse(ctx, user, "OAuth login successful")
+}
 
-	return &model.AuthResponse{
-		Status:  "success",
-		Message: "OAuth registration successful",
-		Token:   token,
-		User:    newUser.ToDTOWithAccounts(accounts),
-	}, nil
+func (s *authService) Logout(ctx context.Context, userID uuid.UUID, sessionID string) error {
+	if s.userRepo == nil {
+		return ErrDatabaseUnavailable
+	}
+	if sessionID == "" {
+		return ErrSessionRequired
+	}
+	if err := s.userRepo.RevokeSession(ctx, sessionID, userID); err != nil {
+		return err
+	}
+	s.pasetoSvc.ForgetSession(sessionID)
+	return nil
+}
+
+func (s *authService) LogoutOthers(ctx context.Context, userID uuid.UUID, exceptSessionID string) error {
+	if s.userRepo == nil {
+		return ErrDatabaseUnavailable
+	}
+	if err := s.userRepo.RevokeUserSessions(ctx, userID, exceptSessionID); err != nil {
+		return err
+	}
+	s.pasetoSvc.ForgetAllSessions()
+	return nil
+}
+
+// revokeOtherSessions is used after security-sensitive changes. Failures are logged, not fatal,
+// because the change itself already succeeded.
+func (s *authService) revokeOtherSessions(ctx context.Context, userID uuid.UUID) {
+	if err := s.LogoutOthers(ctx, userID, auth.SessionIDFromContext(ctx)); err != nil {
+		log.Printf("[Auth] failed to revoke other sessions for user %s: %v", userID, err)
+	}
 }
 
 func (s *authService) GetProfile(ctx context.Context, userID uuid.UUID) (*model.UserDTO, error) {
@@ -467,12 +573,21 @@ func (s *authService) SetPassword(ctx context.Context, userID uuid.UUID, input m
 		return fmt.Errorf("failed to hash password: %w", err)
 	}
 
-	return s.userRepo.UpdatePassword(ctx, userID, string(newHash))
+	if err := s.userRepo.UpdatePassword(ctx, userID, string(newHash)); err != nil {
+		return err
+	}
+
+	// A password change signs out every other device but keeps the current session
+	s.revokeOtherSessions(ctx, userID)
+	return nil
 }
 
 func (s *authService) LinkOAuthAccount(ctx context.Context, userID uuid.UUID, userInfo *OAuthUserInfo) error {
 	if s.userRepo == nil {
 		return ErrDatabaseUnavailable
+	}
+	if !userInfo.EmailVerified {
+		return ErrUnverifiedOAuthEmail
 	}
 
 	var avatarPtr *string
@@ -593,6 +708,41 @@ func generateRecoveryCodes(count int) []string {
 	return codes
 }
 
+// validateTOTP checks a 6-digit code within ±1 time step and returns the matched step counter.
+func validateTOTP(code, secret string) (uint64, bool) {
+	code = strings.TrimSpace(code)
+	if len(code) != 6 {
+		return 0, false
+	}
+	now := time.Now().UTC()
+	opts := totp.ValidateOpts{Period: 30, Skew: 0, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1}
+	for _, offset := range []time.Duration{0, -30 * time.Second, 30 * time.Second} {
+		t := now.Add(offset)
+		if ok, err := totp.ValidateCustom(code, secret, t, opts); err == nil && ok {
+			return uint64(t.Unix()) / 30, true
+		}
+	}
+	return 0, false
+}
+
+// acceptTOTP validates a code and rejects reuse of a time step that was already accepted for this user.
+func (s *authService) acceptTOTP(userID uuid.UUID, code, secret string) bool {
+	counter, ok := validateTOTP(code, secret)
+	if !ok {
+		return false
+	}
+	s.totpReplayMu.Lock()
+	defer s.totpReplayMu.Unlock()
+	if last, seen := s.totpReplay[userID]; seen && counter <= last {
+		return false
+	}
+	if len(s.totpReplay) > 50000 {
+		s.totpReplay = make(map[uuid.UUID]uint64)
+	}
+	s.totpReplay[userID] = counter
+	return true
+}
+
 func (s *authService) Setup2FA(ctx context.Context, userID uuid.UUID) (*model.Setup2FAResponse, error) {
 	if s.userRepo == nil {
 		return nil, ErrDatabaseUnavailable
@@ -601,6 +751,9 @@ func (s *authService) Setup2FA(ctx context.Context, userID uuid.UUID) (*model.Se
 	user, err := s.userRepo.GetByID(ctx, userID)
 	if err != nil {
 		return nil, err
+	}
+	if user.TwoFactorEnabled {
+		return nil, Err2FAAlreadyEnabled
 	}
 
 	key, err := totp.Generate(totp.GenerateOpts{
@@ -612,6 +765,9 @@ func (s *authService) Setup2FA(ctx context.Context, userID uuid.UUID) (*model.Se
 	}
 
 	if err := s.userRepo.Update2FASecret(ctx, userID, key.Secret()); err != nil {
+		if errors.Is(err, repository.ErrTwoFactorAlreadyEnabled) {
+			return nil, Err2FAAlreadyEnabled
+		}
 		return nil, fmt.Errorf("failed to save 2fa secret: %w", err)
 	}
 
@@ -633,7 +789,9 @@ func (s *authService) Setup2FA(ctx context.Context, userID uuid.UUID) (*model.Se
 	}, nil
 }
 
-func (s *authService) Enable2FA(ctx context.Context, userID uuid.UUID, code, secret string) (*model.Enable2FAResponse, error) {
+// Enable2FA activates the pending secret created by Setup2FA. A client-supplied secret is ignored:
+// only the server-generated secret may become active.
+func (s *authService) Enable2FA(ctx context.Context, userID uuid.UUID, code, _ string) (*model.Enable2FAResponse, error) {
 	if s.userRepo == nil {
 		return nil, ErrDatabaseUnavailable
 	}
@@ -642,24 +800,26 @@ func (s *authService) Enable2FA(ctx context.Context, userID uuid.UUID, code, sec
 	if err != nil {
 		return nil, err
 	}
-
-	totpSecret := secret
-	if totpSecret == "" && user.TwoFactorSecret != nil {
-		totpSecret = *user.TwoFactorSecret
+	if user.TwoFactorEnabled {
+		return nil, Err2FAAlreadyEnabled
 	}
-	if totpSecret == "" {
-		return nil, errors.New("no 2fa secret found; please initiate setup first")
+	if user.TwoFactorSecret == nil || *user.TwoFactorSecret == "" {
+		return nil, Err2FANoPendingSecret
 	}
 
-	trimmedCode := strings.TrimSpace(code)
-	if !totp.Validate(trimmedCode, totpSecret) {
-		return nil, errors.New("invalid verification code; please check your authenticator app and try again")
+	if !s.acceptTOTP(userID, code, *user.TwoFactorSecret) {
+		return nil, Err2FASetupCodeInvalid
 	}
 
 	recoveryCodes := generateRecoveryCodes(8)
-	if err := s.userRepo.Enable2FA(ctx, userID, totpSecret, recoveryCodes); err != nil {
+	if err := s.userRepo.Enable2FA(ctx, userID, *user.TwoFactorSecret, recoveryCodes); err != nil {
+		if errors.Is(err, repository.ErrTwoFactorAlreadyEnabled) {
+			return nil, Err2FAAlreadyEnabled
+		}
 		return nil, fmt.Errorf("failed to enable 2fa: %w", err)
 	}
+
+	s.revokeOtherSessions(ctx, userID)
 
 	return &model.Enable2FAResponse{
 		Status:        "success",
@@ -673,20 +833,22 @@ func (s *authService) Disable2FA(ctx context.Context, userID uuid.UUID, code, pa
 		return ErrDatabaseUnavailable
 	}
 
+	if allowed, _, _ := s.attempts.Allow("2fa-disable:"+userID.String(), twoFactorAttemptsPerMin); !allowed {
+		return Err2FATooManyAttempts
+	}
+
 	user, err := s.userRepo.GetByID(ctx, userID)
 	if err != nil {
 		return err
 	}
 
 	if !user.TwoFactorEnabled {
-		return errors.New("two-factor authentication is not currently enabled")
+		return Err2FANotEnabled
 	}
 
 	valid := false
 	if code != "" && user.TwoFactorSecret != nil {
-		if totp.Validate(strings.TrimSpace(code), *user.TwoFactorSecret) {
-			valid = true
-		}
+		valid = s.acceptTOTP(userID, code, *user.TwoFactorSecret)
 	}
 
 	if !valid && password != "" && user.PasswordHash != nil {
@@ -696,10 +858,14 @@ func (s *authService) Disable2FA(ctx context.Context, userID uuid.UUID, code, pa
 	}
 
 	if !valid {
-		return errors.New("invalid confirmation code or password")
+		return Err2FADisableDenied
 	}
 
-	return s.userRepo.Disable2FA(ctx, userID)
+	if err := s.userRepo.Disable2FA(ctx, userID); err != nil {
+		return err
+	}
+	s.revokeOtherSessions(ctx, userID)
+	return nil
 }
 
 func (s *authService) Verify2FA(ctx context.Context, tempToken, code string) (*model.AuthResponse, error) {
@@ -708,46 +874,55 @@ func (s *authService) Verify2FA(ctx context.Context, tempToken, code string) (*m
 	}
 
 	claims, err := s.pasetoSvc.VerifyToken(tempToken)
-	if err != nil {
-		return nil, errors.New("session expired or invalid; please log in again")
-	}
-
-	if claims.Purpose != "2fa_challenge" {
-		return nil, errors.New("invalid token purpose")
+	if err != nil || claims.Purpose != auth.Purpose2FAChallenge {
+		return nil, Err2FASessionInvalid
 	}
 
 	userID, err := uuid.Parse(claims.ID)
 	if err != nil {
-		return nil, errors.New("invalid user id")
+		return nil, Err2FASessionInvalid
+	}
+
+	// Per-account limit on top of the per-IP limiter, so distributed guessing cannot brute force 6 digits
+	if allowed, _, _ := s.attempts.Allow("2fa-verify:"+userID.String(), twoFactorAttemptsPerMin); !allowed {
+		return nil, Err2FATooManyAttempts
 	}
 
 	user, err := s.userRepo.GetByID(ctx, userID)
 	if err != nil {
+		if errors.Is(err, repository.ErrUserNotFound) {
+			return nil, Err2FASessionInvalid
+		}
 		return nil, err
 	}
 
+	if !user.IsActive {
+		return nil, ErrAccountDeactivated
+	}
+
 	if !user.TwoFactorEnabled || user.TwoFactorSecret == nil {
-		return nil, errors.New("two-factor authentication is not active for this account")
+		return nil, Err2FANotActive
 	}
 
 	trimmedCode := strings.TrimSpace(code)
-	valid := len(trimmedCode) == 6 && totp.Validate(trimmedCode, *user.TwoFactorSecret)
+	valid := s.acceptTOTP(userID, trimmedCode, *user.TwoFactorSecret)
 
-	// 2. Try recovery code validation
+	// Try recovery code validation
 	if !valid {
 		consumed, err := s.userRepo.ConsumeRecoveryCode(ctx, userID, trimmedCode)
-		if err == nil && consumed {
-			valid = true
+		if err != nil {
+			return nil, err
 		}
+		valid = consumed
 	}
 
 	if !valid {
-		return nil, errors.New("invalid verification code or recovery code")
+		return nil, Err2FAInvalidCode
 	}
 
-	token, err := s.pasetoSvc.GenerateToken(user, s.tokenTTL)
+	token, err := s.issueSession(ctx, user)
 	if err != nil {
-		return nil, fmt.Errorf("failed to generate token: %w", err)
+		return nil, err
 	}
 
 	accounts := s.getConnectedAccounts(ctx, user.ID)
@@ -759,4 +934,3 @@ func (s *authService) Verify2FA(ctx context.Context, tempToken, code string) (*m
 		User:    user.ToDTOWithAccounts(accounts),
 	}, nil
 }
-
