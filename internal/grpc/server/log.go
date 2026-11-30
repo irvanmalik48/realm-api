@@ -62,7 +62,7 @@ func (s *LogServer) GetLogs(ctx context.Context, req *realmv1.GetLogsRequest) (*
 
 	logs, total, err := s.logRepo.GetLogs(ctx, limit, offset, level, search, traceID)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "Failed to get logs: %v", err)
+		return nil, internalStatus("Failed to get logs", err)
 	}
 
 	protoLogs := make([]*realmv1.LogEntry, len(logs))
@@ -101,7 +101,7 @@ func (s *LogServer) DeleteLogs(ctx context.Context, req *realmv1.DeleteLogsReque
 
 	deleted, err := s.logRepo.DeleteLogs(ctx, beforeTime, logID, req.GetClearAll())
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "Failed to delete logs: %v", err)
+		return nil, internalStatus("Failed to delete logs", err)
 	}
 
 	return &realmv1.DeleteLogsResponse{
