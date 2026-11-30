@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"strings"
 
 	"github.com/irvanmalik48/realm-api/internal/config"
@@ -16,13 +17,13 @@ import (
 
 type LastFMServer struct {
 	realmv1.UnimplementedLastFMServiceServer
-	cfg     *config.Config
+	cfg       *config.Config
 	lastFMSvc service.LastFMService
 }
 
 func NewLastFMServer(cfg *config.Config, lastFMSvc service.LastFMService) *LastFMServer {
 	return &LastFMServer{
-		cfg:     cfg,
+		cfg:       cfg,
 		lastFMSvc: lastFMSvc,
 	}
 }
@@ -57,7 +58,8 @@ func (s *LastFMServer) GetRecentTracks(ctx context.Context, req *realmv1.GetRece
 
 	data, err := s.lastFMSvc.GetRecentTracks(ctx, username, limit)
 	if err != nil {
-		return nil, status.Error(codes.Unavailable, fmt.Sprintf("Failed to fetch LastFM tracks: %v", err))
+		log.Printf("[gRPC] Failed to fetch LastFM tracks: %v", err)
+		return nil, status.Error(codes.Unavailable, "Failed to fetch LastFM tracks")
 	}
 
 	rawBytes, _ := json.Marshal(data)
@@ -121,7 +123,8 @@ func (s *LastFMServer) GetUserInfo(ctx context.Context, req *realmv1.GetUserInfo
 
 	data, err := s.lastFMSvc.GetUserInfo(ctx, username)
 	if err != nil {
-		return nil, status.Error(codes.Unavailable, fmt.Sprintf("Failed to fetch LastFM user: %v", err))
+		log.Printf("[gRPC] Failed to fetch LastFM user: %v", err)
+		return nil, status.Error(codes.Unavailable, "Failed to fetch LastFM user")
 	}
 
 	rawBytes, _ := json.Marshal(data)
