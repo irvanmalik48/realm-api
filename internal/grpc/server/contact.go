@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/irvanmalik48/realm-api/internal/model"
+	"github.com/irvanmalik48/realm-api/internal/repository"
 	"github.com/irvanmalik48/realm-api/internal/service"
 	realmv1 "github.com/irvanmalik48/realm-api/pkg/pb/realm/v1"
 	"golang.org/x/time/rate"
@@ -28,13 +29,15 @@ type contactIPLimiter struct {
 type ContactServer struct {
 	realmv1.UnimplementedContactServiceServer
 	contactSvc service.ContactService
+	adminRepo  repository.AdminRepository
 	limiters   map[string]*contactIPLimiter
 	mu         sync.Mutex
 }
 
-func NewContactServer(contactSvc service.ContactService) *ContactServer {
+func NewContactServer(contactSvc service.ContactService, adminRepo repository.AdminRepository) *ContactServer {
 	return &ContactServer{
 		contactSvc: contactSvc,
+		adminRepo:  adminRepo,
 		limiters:   make(map[string]*contactIPLimiter),
 	}
 }
@@ -128,9 +131,12 @@ func (s *ContactServer) SendMessage(ctx context.Context, req *realmv1.SendMessag
 }
 
 func (s *ContactServer) ListSubmissions(ctx context.Context, req *realmv1.ListSubmissionsRequest) (*realmv1.ListSubmissionsResponse, error) {
+	if err := Authorize(ctx, s.adminRepo, "messages:read", "messages:delete"); err != nil {
+		return nil, err
+	}
 	submissions, total, err := s.contactSvc.ListSubmissions(ctx, int(req.GetLimit()), int(req.GetOffset()), req.GetSearch())
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "Failed to list submissions: %v", err)
+		return nil, internalStatus("Failed to list submissions", err)
 	}
 
 	pbSubmissions := make([]*realmv1.ContactSubmission, 0, len(submissions))
@@ -154,13 +160,16 @@ func (s *ContactServer) ListSubmissions(ctx context.Context, req *realmv1.ListSu
 }
 
 func (s *ContactServer) DeleteSubmission(ctx context.Context, req *realmv1.DeleteSubmissionRequest) (*realmv1.DeleteSubmissionResponse, error) {
+	if err := Authorize(ctx, s.adminRepo, "messages:delete"); err != nil {
+		return nil, err
+	}
 	id, err := uuid.Parse(req.GetId())
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "Invalid submission ID format")
 	}
 
 	if err := s.contactSvc.DeleteSubmission(ctx, id); err != nil {
-		return nil, status.Errorf(codes.Internal, "Failed to delete submission: %v", err)
+		return nil, internalStatus("Failed to delete submission", err)
 	}
 
 	return &realmv1.DeleteSubmissionResponse{
