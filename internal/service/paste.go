@@ -29,12 +29,40 @@ type PasteService interface {
 	DeletePaste(ctx context.Context, slug string) error
 }
 
+const (
+	viewIncrementTimeout  = 5 * time.Second
+	maxPendingViewUpdates = 64
+)
+
 type pasteService struct {
 	repo repository.PasteRepository
+	// viewSlots bounds in-flight background view-count updates so a slow
+	// database cannot accumulate one goroutine per page view.
+	viewSlots chan struct{}
 }
 
 func NewPasteService(repo repository.PasteRepository) PasteService {
-	return &pasteService{repo: repo}
+	return &pasteService{
+		repo:      repo,
+		viewSlots: make(chan struct{}, maxPendingViewUpdates),
+	}
+}
+
+// incrementViewsAsync records a view in the background with a timeout,
+// dropping the update when too many are already pending.
+func (s *pasteService) incrementViewsAsync(ctx context.Context, slug string) {
+	select {
+	case s.viewSlots <- struct{}{}:
+	default:
+		return
+	}
+
+	go func(bgCtx context.Context) {
+		defer func() { <-s.viewSlots }()
+		updateCtx, cancel := context.WithTimeout(bgCtx, viewIncrementTimeout)
+		defer cancel()
+		_ = s.repo.IncrementViews(updateCtx, slug)
+	}(context.WithoutCancel(ctx))
 }
 
 func parseTTL(ttl string) *time.Time {
@@ -167,9 +195,7 @@ func (s *pasteService) GetPasteBySlug(ctx context.Context, slug string, password
 	}
 
 	// Increment view count asynchronously
-	go func() {
-		_ = s.repo.IncrementViews(context.Background(), slug)
-	}()
+	s.incrementViewsAsync(ctx, slug)
 
 	return p, nil
 }
@@ -198,9 +224,7 @@ func (s *pasteService) GetRawContent(ctx context.Context, slug string, password 
 	}
 
 	// Increment view count asynchronously
-	go func() {
-		_ = s.repo.IncrementViews(context.Background(), slug)
-	}()
+	s.incrementViewsAsync(ctx, slug)
 
 	return content, nil
 }
