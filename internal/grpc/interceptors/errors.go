@@ -29,7 +29,8 @@ func MapError(err error) error {
 	// Authentication / Credentials
 	case errors.Is(err, service.ErrInvalidCredentials),
 		errors.Is(err, auth.ErrInvalidToken),
-		errors.Is(err, auth.ErrExpiredToken):
+		errors.Is(err, auth.ErrExpiredToken),
+		errors.Is(err, auth.ErrSessionRevoked):
 		return status.Error(codes.Unauthenticated, err.Error())
 
 	// Resource Not Found
@@ -48,6 +49,7 @@ func MapError(err error) error {
 	case errors.Is(err, service.ErrInvalidEmail),
 		errors.Is(err, service.ErrInvalidUsername),
 		errors.Is(err, service.ErrPasswordTooShort),
+		errors.Is(err, service.ErrPasswordTooLong),
 		errors.Is(err, service.ErrFullNameRequired),
 		errors.Is(err, service.ErrEmptySlug),
 		errors.Is(err, service.ErrInvalidReaction),
@@ -63,7 +65,9 @@ func MapError(err error) error {
 
 	// Permission Denied / Prohibited
 	case errors.Is(err, repository.ErrCannotUnlinkLastAuth),
-		errors.Is(err, service.ErrUnauthorizedCommentAction):
+		errors.Is(err, service.ErrUnauthorizedCommentAction),
+		errors.Is(err, service.ErrAccountDeactivated),
+		errors.Is(err, service.ErrOAuthEmailConflict):
 		return status.Error(codes.PermissionDenied, err.Error())
 
 	// Database Unavailable
