@@ -132,6 +132,17 @@ func (db *DB) migrate(ctx context.Context) error {
 	CREATE INDEX IF NOT EXISTS idx_users_provider ON users(provider, provider_id);
 	CREATE INDEX IF NOT EXISTS idx_users_is_active ON users(is_active);
 
+	-- Server-side login sessions so PASETO tokens can be revoked (logout, password change, deactivation)
+	CREATE TABLE IF NOT EXISTS user_sessions (
+		id TEXT PRIMARY KEY,
+		user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+		expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+		revoked_at TIMESTAMP WITH TIME ZONE
+	);
+	CREATE INDEX IF NOT EXISTS idx_user_sessions_user_id ON user_sessions(user_id);
+	CREATE INDEX IF NOT EXISTS idx_user_sessions_expires_at ON user_sessions(expires_at);
+
 	CREATE TABLE IF NOT EXISTS user_oauth_accounts (
 		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
 		user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -300,11 +311,18 @@ func (db *DB) BootstrapSuperadmins(ctx context.Context, superadminEmails []strin
 			continue
 		}
 
+		// Only promote accounts whose ownership of the email is proven by a verified OAuth
+		// identity with the same address. Local registration never verifies email, so an
+		// attacker could otherwise pre-register a superadmin address and be promoted.
 		query := `
 		INSERT INTO admin_users (user_id, is_superadmin, permissions)
-		SELECT id, true, ARRAY['*']
-		FROM users
-		WHERE LOWER(email) = $1
+		SELECT u.id, true, ARRAY['*']
+		FROM users u
+		WHERE LOWER(u.email) = $1
+		  AND EXISTS (
+			SELECT 1 FROM user_oauth_accounts o
+			WHERE o.user_id = u.id AND LOWER(o.email) = $1
+		  )
 		ON CONFLICT (user_id) DO UPDATE
 		SET is_superadmin = true, permissions = ARRAY['*'], updated_at = NOW();
 		`
