@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -41,10 +42,18 @@ func (h *TraceHandler) WithGroup(name string) slog.Handler {
 	return &TraceHandler{Handler: h.Handler.WithGroup(name)}
 }
 
+// dbSinkState is shared by a DBLogSink and every handler derived from it via WithAttrs/WithGroup.
+type dbSinkState struct {
+	logChan  chan dbLogItem
+	done     chan struct{}
+	finished chan struct{}
+	stopOnce sync.Once
+}
+
 // DBLogSink wraps a handler and mirrors log records asynchronously to system_logs table
 type DBLogSink struct {
 	slog.Handler
-	logChan chan dbLogItem
+	state *dbSinkState
 }
 
 type dbLogItem struct {
@@ -56,14 +65,20 @@ type dbLogItem struct {
 	spanID     string
 }
 
+var (
+	activeSinkMu sync.Mutex
+	activeSink   *dbSinkState
+)
+
 func NewDBLogSink(base slog.Handler, db *database.DB) *DBLogSink {
-	sink := &DBLogSink{
-		Handler: base,
-		logChan: make(chan dbLogItem, 1000),
+	state := &dbSinkState{
+		logChan:  make(chan dbLogItem, 1000),
+		done:     make(chan struct{}),
+		finished: make(chan struct{}),
 	}
 
-	go sink.worker(db)
-	return sink
+	go state.worker(db)
+	return &DBLogSink{Handler: base, state: state}
 }
 
 func (s *DBLogSink) Handle(ctx context.Context, r slog.Record) error {
@@ -83,7 +98,9 @@ func (s *DBLogSink) Handle(ctx context.Context, r slog.Record) error {
 	})
 
 	select {
-	case s.logChan <- dbLogItem{
+	case <-s.state.done:
+		// Sink stopped during shutdown; only the base handler receives the record.
+	case s.state.logChan <- dbLogItem{
 		timestamp:  r.Time,
 		level:      r.Level.String(),
 		message:    r.Message,
@@ -99,29 +116,69 @@ func (s *DBLogSink) Handle(ctx context.Context, r slog.Record) error {
 }
 
 func (s *DBLogSink) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return &DBLogSink{Handler: s.Handler.WithAttrs(attrs), logChan: s.logChan}
+	return &DBLogSink{Handler: s.Handler.WithAttrs(attrs), state: s.state}
 }
 
 func (s *DBLogSink) WithGroup(name string) slog.Handler {
-	return &DBLogSink{Handler: s.Handler.WithGroup(name), logChan: s.logChan}
+	return &DBLogSink{Handler: s.Handler.WithGroup(name), state: s.state}
 }
 
-func (s *DBLogSink) worker(db *database.DB) {
-	query := `
+func (st *dbSinkState) worker(db *database.DB) {
+	defer close(st.finished)
+
+	for {
+		select {
+		case item := <-st.logChan:
+			st.write(db, item)
+		case <-st.done:
+			// Flush whatever is already buffered, then exit.
+			for {
+				select {
+				case item := <-st.logChan:
+					st.write(db, item)
+				default:
+					return
+				}
+			}
+		}
+	}
+}
+
+func (st *dbSinkState) write(db *database.DB, item dbLogItem) {
+	const query = `
 		INSERT INTO system_logs (id, timestamp, level, message, trace_id, span_id, attributes)
 		VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
 	`
-	for item := range s.logChan {
-		attrJSON, err := json.Marshal(item.attributes)
-		if err != nil {
-			attrJSON = []byte("{}")
-		}
+	attrJSON, err := json.Marshal(item.attributes)
+	if err != nil {
+		attrJSON = []byte("{}")
+	}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_, _ = db.Pool.Exec(ctx, query,
-			uuid.New(), item.timestamp, item.level, item.message, item.traceID, item.spanID, string(attrJSON),
-		)
-		cancel()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	_, _ = db.Pool.Exec(ctx, query,
+		uuid.New(), item.timestamp, item.level, item.message, item.traceID, item.spanID, string(attrJSON),
+	)
+	cancel()
+}
+
+// stop signals the worker to flush and exit, waiting up to timeout for it to finish.
+func (st *dbSinkState) stop(timeout time.Duration) {
+	st.stopOnce.Do(func() { close(st.done) })
+	select {
+	case <-st.finished:
+	case <-time.After(timeout):
+	}
+}
+
+// CloseDBLogSink stops the asynchronous database log worker. Call it before closing the DB pool.
+func CloseDBLogSink(timeout time.Duration) {
+	activeSinkMu.Lock()
+	st := activeSink
+	activeSink = nil
+	activeSinkMu.Unlock()
+
+	if st != nil {
+		st.stop(timeout)
 	}
 }
 
@@ -141,7 +198,18 @@ func InitLogger(env string, db ...*database.DB) *slog.Logger {
 
 	wrapped := NewTraceHandler(baseHandler)
 	if len(db) > 0 && db[0] != nil {
-		logger := slog.New(NewDBLogSink(wrapped, db[0]))
+		sink := NewDBLogSink(wrapped, db[0])
+
+		// Replace (and stop) any previously installed sink so its worker does not linger.
+		activeSinkMu.Lock()
+		prev := activeSink
+		activeSink = sink.state
+		activeSinkMu.Unlock()
+		if prev != nil {
+			prev.stop(time.Second)
+		}
+
+		logger := slog.New(sink)
 		slog.SetDefault(logger)
 		return logger
 	}
