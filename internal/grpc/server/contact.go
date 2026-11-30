@@ -26,8 +26,17 @@ type contactIPLimiter struct {
 	lastSeen time.Time
 }
 
+const (
+	// A contact limiter refills completely after 10 idle minutes (5 tokens at 1 per 2 minutes),
+	// so an entry idle that long is equivalent to a fresh one and can be dropped.
+	contactLimiterIdleTTL   = 10 * time.Minute
+	contactLimiterSweepGap  = 1 * time.Minute
+	contactLimiterMaxTotals = 10000
+)
+
 type ContactServer struct {
 	realmv1.UnimplementedContactServiceServer
+	lastSweep  time.Time
 	contactSvc service.ContactService
 	adminRepo  repository.AdminRepository
 	limiters   map[string]*contactIPLimiter
@@ -47,10 +56,11 @@ func (s *ContactServer) isAllowed(ip string) bool {
 	defer s.mu.Unlock()
 
 	now := time.Now()
-	// Periodic eviction if map grows
-	if len(s.limiters) > 1000 {
+	// Time-gated sweep keeps the map small without scanning it on every request.
+	if now.Sub(s.lastSweep) >= contactLimiterSweepGap {
+		s.lastSweep = now
 		for k, v := range s.limiters {
-			if now.Sub(v.lastSeen) > 30*time.Minute {
+			if now.Sub(v.lastSeen) > contactLimiterIdleTTL {
 				delete(s.limiters, k)
 			}
 		}
@@ -58,6 +68,17 @@ func (s *ContactServer) isAllowed(ip string) bool {
 
 	entry, exists := s.limiters[ip]
 	if !exists {
+		// Hard cap: evict the least recently seen entry before adding a new one.
+		if len(s.limiters) >= contactLimiterMaxTotals {
+			var oldestKey string
+			var oldest time.Time
+			for k, v := range s.limiters {
+				if oldestKey == "" || v.lastSeen.Before(oldest) {
+					oldestKey, oldest = k, v.lastSeen
+				}
+			}
+			delete(s.limiters, oldestKey)
+		}
 		// 5 requests per 10 minutes = 1 token per 2 minutes, burst 5
 		lim := rate.NewLimiter(rate.Every(2*time.Minute), 5)
 		entry = &contactIPLimiter{limiter: lim, lastSeen: now}
