@@ -242,6 +242,31 @@ type UserClaims struct {
 	Issuer    string    `json:"iss"`
 	Subject   string    `json:"sub"`
 	Audience  string    `json:"aud"`
+	// TokenID is the unique token identifier. For "auth" tokens it is also the server-side session ID.
+	TokenID string `json:"jti,omitempty"`
+	// SessionID binds a derived short-lived token (upload, oauth_link) to its parent login session.
+	SessionID string `json:"sid,omitempty"`
+	// Nonce binds a token to a value only the initiating browser knows (OAuth exchange).
+	Nonce string `json:"nonce,omitempty"`
+}
+
+// Session returns the server-side session ID this token depends on, if any.
+func (c *UserClaims) Session() string {
+	if c.SessionID != "" {
+		return c.SessionID
+	}
+	if c.Purpose == "auth" {
+		return c.TokenID
+	}
+	return ""
+}
+
+// SessionState is the server-side view of a login session used to validate tokens.
+type SessionState struct {
+	UserID     uuid.UUID
+	ExpiresAt  time.Time
+	UserActive bool
+	Revoked    bool
 }
 
 type CheckAvailabilityResponse struct {
