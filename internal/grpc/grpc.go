@@ -1,6 +1,7 @@
 package grpc
 
 import (
+	"sync"
 	"time"
 
 	"github.com/irvanmalik48/realm-api/internal/auth"
@@ -29,6 +30,23 @@ type ServerDeps struct {
 	AdminRepo     repository.AdminRepository
 	PasteRepo     repository.PasteRepository
 	Paseto        auth.PasetoService
+}
+
+var (
+	fallbackAuthOnce    sync.Once
+	fallbackTokenCache  *auth.TokenCache
+	fallbackRateLimiter *auth.TokenRateLimiter
+)
+
+// sharedFallbackAuth lazily builds one process-wide cache and limiter for callers that do not
+// inject their own. *grpc.Server has no stop hook to close per-server instances, so sharing them
+// keeps repeated NewServer calls (e.g. in tests) from each leaking two cleanup goroutines.
+func sharedFallbackAuth() (*auth.TokenCache, *auth.TokenRateLimiter) {
+	fallbackAuthOnce.Do(func() {
+		fallbackTokenCache = auth.NewTokenCache(5 * time.Minute)
+		fallbackRateLimiter = auth.NewTokenRateLimiter()
+	})
+	return fallbackTokenCache, fallbackRateLimiter
 }
 
 // NewServer creates and configures a new gRPC server with all services and interceptors registered.
@@ -85,11 +103,14 @@ func NewServer(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *grpc.S
 		}
 	}
 
-	if tokenCache == nil {
-		tokenCache = auth.NewTokenCache(5 * time.Minute)
-	}
-	if tokenLimiter == nil {
-		tokenLimiter = auth.NewTokenRateLimiter()
+	if tokenCache == nil || tokenLimiter == nil {
+		fallbackCache, fallbackLimiter := sharedFallbackAuth()
+		if tokenCache == nil {
+			tokenCache = fallbackCache
+		}
+		if tokenLimiter == nil {
+			tokenLimiter = fallbackLimiter
+		}
 	}
 
 	if pasetoSvc == nil {
