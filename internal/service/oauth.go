@@ -199,14 +199,17 @@ func (s *oauthService) HandleGitHubCallback(ctx context.Context, code string) (*
 
 	// Fetch verified email from /user/emails
 	emailsResp, err := client.Get("https://api.github.com/user/emails")
-	if err == nil && emailsResp.StatusCode == http.StatusOK {
+	if err == nil {
+		// Close on every status, not just 200, so the connection is released.
 		defer emailsResp.Body.Close()
+	}
+	if err == nil && emailsResp.StatusCode == http.StatusOK {
 		var emails []struct {
 			Email    string `json:"email"`
 			Primary  bool   `json:"primary"`
 			Verified bool   `json:"verified"`
 		}
-		bodyBytes, _ := io.ReadAll(emailsResp.Body)
+		bodyBytes, _ := io.ReadAll(io.LimitReader(emailsResp.Body, 1<<20))
 		if err := json.Unmarshal(bodyBytes, &emails); err == nil {
 			for _, e := range emails {
 				if e.Verified {
