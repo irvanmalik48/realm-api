@@ -126,7 +126,7 @@ func (s *PasteServer) CreatePaste(ctx context.Context, req *realmv1.CreatePasteR
 		if errors.Is(err, service.ErrPasteTooLarge) {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
-		return nil, status.Errorf(codes.Internal, "Failed to create paste: %v", err)
+		return nil, internalStatus("Failed to create paste", err)
 	}
 
 	return mapPasteToProto(created), nil
@@ -149,7 +149,7 @@ func (s *PasteServer) GetPaste(ctx context.Context, req *realmv1.GetPasteRequest
 		if errors.Is(err, service.ErrInvalidPassword) {
 			return nil, status.Error(codes.Unauthenticated, "Invalid paste password")
 		}
-		return nil, status.Errorf(codes.Internal, "Failed to get paste: %v", err)
+		return nil, internalStatus("Failed to get paste", err)
 	}
 
 	return mapPasteToProto(p), nil
@@ -175,7 +175,7 @@ func (s *PasteServer) GetRawPaste(ctx context.Context, req *realmv1.GetRawPasteR
 		if errors.Is(err, service.ErrInvalidPassword) {
 			return nil, status.Error(codes.Unauthenticated, "Invalid paste password")
 		}
-		return nil, status.Errorf(codes.Internal, "Failed to get raw paste: %v", err)
+		return nil, internalStatus("Failed to get raw paste", err)
 	}
 
 	return &realmv1.GetRawPasteResponse{Content: content}, nil
@@ -192,7 +192,7 @@ func (s *PasteServer) ListPastes(ctx context.Context, req *realmv1.ListPastesReq
 
 	res, err := s.pasteSvc.ListPastes(ctx, req.GetSearch(), req.GetSyntax(), req.IsPublicOnly, userID, limit, offset)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "Failed to list pastes: %v", err)
+		return nil, internalStatus("Failed to list pastes", err)
 	}
 
 	protoPastes := make([]*realmv1.PasteSummary, len(res.Pastes))
@@ -220,7 +220,7 @@ func (s *PasteServer) DeletePaste(ctx context.Context, req *realmv1.DeletePasteR
 		if errors.Is(err, repository.ErrPasteNotFound) {
 			return nil, status.Error(codes.NotFound, "Paste not found")
 		}
-		return nil, status.Errorf(codes.Internal, "Failed to delete paste: %v", err)
+		return nil, internalStatus("Failed to delete paste", err)
 	}
 
 	return &realmv1.DeletePasteResponse{
