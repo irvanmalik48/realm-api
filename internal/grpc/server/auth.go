@@ -8,6 +8,8 @@ import (
 	"github.com/irvanmalik48/realm-api/internal/model"
 	"github.com/irvanmalik48/realm-api/internal/service"
 	realmv1 "github.com/irvanmalik48/realm-api/pkg/pb/realm/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type AuthServer struct {
@@ -80,6 +82,12 @@ func (s *AuthServer) Login(ctx context.Context, req *realmv1.LoginRequest) (*rea
 	resp, err := s.authSvc.Login(ctx, input)
 	if err != nil {
 		return nil, err
+	}
+
+	// The gRPC AuthResponse has no fields for a 2FA challenge, so never report a token-less
+	// "success". Clients must use REST POST /v1/auth/login and /v1/auth/2fa/verify for these accounts.
+	if resp.TwoFactorRequired || resp.Token == "" {
+		return nil, status.Error(codes.FailedPrecondition, "two-factor authentication required; sign in via POST /v1/auth/login")
 	}
 
 	return &realmv1.AuthResponse{
