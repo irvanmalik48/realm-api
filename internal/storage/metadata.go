@@ -102,13 +102,11 @@ func ValidateImageURL(rawURL string) (*url.URL, error) {
 	return parsed, nil
 }
 
-// FetchAndProcessImage downloads an image safely and computes its metadata, blurhash, and blurDataURL.
-func FetchAndProcessImage(ctx context.Context, targetURL string) (*ImageMetadata, error) {
-	parsedURL, err := ValidateImageURL(targetURL)
-	if err != nil {
-		return nil, err
-	}
+// imageFetchClient is shared across requests so idle keep-alive connections are pooled
+// and reaped instead of piling up in a fresh Transport per call.
+var imageFetchClient = newImageFetchClient()
 
+func newImageFetchClient() *http.Client {
 	dialer := &net.Dialer{
 		Timeout: 5 * time.Second,
 	}
@@ -140,9 +138,13 @@ func FetchAndProcessImage(ctx context.Context, targetURL string) (*ImageMetadata
 			return dialer.DialContext(ctx, network, net.JoinHostPort(safeIP.String(), port))
 		},
 		ResponseHeaderTimeout: 5 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   2,
+		IdleConnTimeout:       30 * time.Second,
 	}
 
-	client := &http.Client{
+	return &http.Client{
 		Transport: transport,
 		Timeout:   FetchTimeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -155,6 +157,14 @@ func FetchAndProcessImage(ctx context.Context, targetURL string) (*ImageMetadata
 			return nil
 		},
 	}
+}
+
+// FetchAndProcessImage downloads an image safely and computes its metadata, blurhash, and blurDataURL.
+func FetchAndProcessImage(ctx context.Context, targetURL string) (*ImageMetadata, error) {
+	parsedURL, err := ValidateImageURL(targetURL)
+	if err != nil {
+		return nil, err
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsedURL.String(), nil)
 	if err != nil {
@@ -163,7 +173,7 @@ func FetchAndProcessImage(ctx context.Context, targetURL string) (*ImageMetadata
 	req.Header.Set("User-Agent", "Realm-Image-Bot/1.0 (+https://realm.irvanmalik48.com)")
 	req.Header.Set("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
 
-	resp, err := client.Do(req)
+	resp, err := imageFetchClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrFetchImageFailed, err)
 	}
