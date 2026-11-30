@@ -1,12 +1,17 @@
 package handler
 
 import (
+	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
-	"fmt"
+	"log"
 	"net/http"
 	"net/url"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/google/uuid"
@@ -15,7 +20,14 @@ import (
 	"github.com/irvanmalik48/realm-api/internal/model"
 	"github.com/irvanmalik48/realm-api/internal/repository"
 	"github.com/irvanmalik48/realm-api/internal/service"
-	"strings"
+)
+
+const (
+	oauthCookieTTL     = 300 // seconds
+	oauthExchangeTTL   = 2 * time.Minute
+	oauthLinkTicketTTL = 5 * time.Minute
+	uploadTokenTTL     = 10 * time.Minute
+	maxNonceLength     = 128
 )
 
 func getUserIDFromLocals(c *fiber.Ctx) (uuid.UUID, bool) {
@@ -26,20 +38,94 @@ func getUserIDFromLocals(c *fiber.Ctx) (uuid.UUID, bool) {
 	return uuid.Nil, false
 }
 
+func getSessionIDFromLocals(c *fiber.Ctx) string {
+	if sid, ok := c.Locals("session_id").(string); ok {
+		return sid
+	}
+	return ""
+}
+
+// sessionContext carries the caller's session ID into service calls.
+func sessionContext(c *fiber.Ctx) context.Context {
+	return auth.WithSessionID(c.Context(), getSessionIDFromLocals(c))
+}
+
+// internalError logs the real cause and returns a generic message to the client.
+func internalError(c *fiber.Ctx, op string, err error) error {
+	log.Printf("[Auth] %s failed: %v", op, err)
+	return ErrorResponse(c, "An internal error occurred. Please try again later.", http.StatusInternalServerError)
+}
+
+// usedTokenSet remembers consumed one-time tokens until they expire.
+type usedTokenSet struct {
+	items map[string]time.Time
+	mu    sync.Mutex
+}
+
+func (u *usedTokenSet) consume(id string, expiresAt time.Time) bool {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	now := time.Now()
+	for k, exp := range u.items {
+		if now.After(exp) {
+			delete(u.items, k)
+		}
+	}
+	if _, used := u.items[id]; used {
+		return false
+	}
+	u.items[id] = expiresAt
+	return true
+}
+
 type AuthHandler struct {
-	cfg       *config.Config
-	authSvc   service.AuthService
-	oauthSvc  service.OAuthService
-	pasetoSvc auth.PasetoService
+	cfg           *config.Config
+	authSvc       service.AuthService
+	oauthSvc      service.OAuthService
+	pasetoSvc     auth.PasetoService
+	adminRepo     repository.AdminRepository
+	usedExchanges *usedTokenSet
 }
 
 func NewAuthHandler(cfg *config.Config, authSvc service.AuthService, oauthSvc service.OAuthService, pasetoSvc auth.PasetoService) *AuthHandler {
 	return &AuthHandler{
-		cfg:       cfg,
-		authSvc:   authSvc,
-		oauthSvc:  oauthSvc,
-		pasetoSvc: pasetoSvc,
+		cfg:           cfg,
+		authSvc:       authSvc,
+		oauthSvc:      oauthSvc,
+		pasetoSvc:     pasetoSvc,
+		usedExchanges: &usedTokenSet{items: make(map[string]time.Time)},
 	}
+}
+
+// SetAdminRepo lets GetMe report the caller's admin role.
+func (h *AuthHandler) SetAdminRepo(repo repository.AdminRepository) {
+	h.adminRepo = repo
+}
+
+func (h *AuthHandler) frontendURL() string {
+	if h.cfg != nil && h.cfg.FrontendURL != "" {
+		return strings.TrimRight(h.cfg.FrontendURL, "/")
+	}
+	return "http://localhost:3000"
+}
+
+func (h *AuthHandler) secureCookies() bool {
+	return h.cfg != nil && h.cfg.Environment == "production"
+}
+
+func (h *AuthHandler) setTempCookie(c *fiber.Ctx, name, value string) {
+	maxAge := oauthCookieTTL
+	if value == "" {
+		maxAge = -1
+	}
+	c.Cookie(&fiber.Cookie{
+		Name:     name,
+		Value:    value,
+		MaxAge:   maxAge,
+		HTTPOnly: true,
+		Secure:   h.secureCookies(),
+		SameSite: "Lax",
+	})
 }
 
 func (h *AuthHandler) Register(c *fiber.Ctx) error {
@@ -54,10 +140,11 @@ func (h *AuthHandler) Register(c *fiber.Ctx) error {
 			return ErrorResponse(c, "An account with this email or username already exists.", http.StatusConflict)
 		}
 		if errors.Is(err, service.ErrInvalidEmail) || errors.Is(err, service.ErrInvalidUsername) ||
-			errors.Is(err, service.ErrPasswordTooShort) || errors.Is(err, service.ErrFullNameRequired) {
+			errors.Is(err, service.ErrPasswordTooShort) || errors.Is(err, service.ErrPasswordTooLong) ||
+			errors.Is(err, service.ErrFullNameRequired) {
 			return ErrorResponse(c, err.Error(), http.StatusBadRequest)
 		}
-		return ErrorResponse(c, fmt.Sprintf("Registration failed: %v", err), http.StatusInternalServerError)
+		return internalError(c, "register", err)
 	}
 
 	return c.Status(http.StatusCreated).JSON(resp)
@@ -77,10 +164,43 @@ func (h *AuthHandler) Login(c *fiber.Ctx) error {
 		if errors.Is(err, service.ErrInvalidCredentials) {
 			return ErrorResponse(c, "Invalid email/username or password.", http.StatusUnauthorized)
 		}
-		return ErrorResponse(c, err.Error(), http.StatusUnauthorized)
+		return internalError(c, "login", err)
 	}
 
 	return c.Status(http.StatusOK).JSON(resp)
+}
+
+// Logout revokes the caller's current session server-side.
+func (h *AuthHandler) Logout(c *fiber.Ctx) error {
+	userID, ok := getUserIDFromLocals(c)
+	if !ok {
+		return ErrorResponse(c, "Unauthorized", http.StatusUnauthorized)
+	}
+	if err := h.authSvc.Logout(c.Context(), userID, getSessionIDFromLocals(c)); err != nil {
+		if errors.Is(err, service.ErrSessionRequired) {
+			return ErrorResponse(c, "Unauthorized: no active session", http.StatusUnauthorized)
+		}
+		return internalError(c, "logout", err)
+	}
+	return c.Status(http.StatusOK).JSON(fiber.Map{
+		"status":  "success",
+		"message": "Logged out successfully",
+	})
+}
+
+// LogoutOthers revokes every session of the caller except the current one.
+func (h *AuthHandler) LogoutOthers(c *fiber.Ctx) error {
+	userID, ok := getUserIDFromLocals(c)
+	if !ok {
+		return ErrorResponse(c, "Unauthorized", http.StatusUnauthorized)
+	}
+	if err := h.authSvc.LogoutOthers(c.Context(), userID, getSessionIDFromLocals(c)); err != nil {
+		return internalError(c, "logout other sessions", err)
+	}
+	return c.Status(http.StatusOK).JSON(fiber.Map{
+		"status":  "success",
+		"message": "All other sessions have been signed out",
+	})
 }
 
 func (h *AuthHandler) GetMe(c *fiber.Ctx) error {
@@ -94,13 +214,31 @@ func (h *AuthHandler) GetMe(c *fiber.Ctx) error {
 		if errors.Is(err, repository.ErrUserNotFound) {
 			return ErrorResponse(c, "User profile not found", http.StatusNotFound)
 		}
-		return ErrorResponse(c, fmt.Sprintf("Failed to fetch user: %v", err), http.StatusInternalServerError)
+		return internalError(c, "get profile", err)
 	}
 
-	return c.Status(http.StatusOK).JSON(fiber.Map{
+	resp := fiber.Map{
 		"status": "success",
 		"user":   userDTO,
-	})
+		"admin":  nil,
+	}
+
+	if h.adminRepo != nil {
+		admin, err := h.adminRepo.GetByUserID(c.Context(), userID)
+		if err == nil && admin != nil {
+			perms := admin.Permissions
+			if perms == nil {
+				perms = []string{}
+			}
+			resp["admin"] = fiber.Map{
+				"id":            admin.ID,
+				"is_superadmin": admin.IsSuperadmin,
+				"permissions":   perms,
+			}
+		}
+	}
+
+	return c.Status(http.StatusOK).JSON(resp)
 }
 
 func (h *AuthHandler) UpdateProfile(c *fiber.Ctx) error {
@@ -122,7 +260,7 @@ func (h *AuthHandler) UpdateProfile(c *fiber.Ctx) error {
 		if errors.Is(err, service.ErrUsernameTaken) {
 			return ErrorResponse(c, err.Error(), http.StatusConflict)
 		}
-		return ErrorResponse(c, fmt.Sprintf("Failed to update profile: %v", err), http.StatusInternalServerError)
+		return internalError(c, "update profile", err)
 	}
 
 	return c.Status(http.StatusOK).JSON(fiber.Map{
@@ -132,218 +270,216 @@ func (h *AuthHandler) UpdateProfile(c *fiber.Ctx) error {
 	})
 }
 
-func (h *AuthHandler) GoogleLogin(c *fiber.Ctx) error {
-	stateBytes := make([]byte, 16)
-	_, _ = rand.Read(stateBytes)
-	state := hex.EncodeToString(stateBytes)
-
-	// Check if linking from an authenticated session
-	token := c.Query("token")
-	if token == "" {
-		token = c.Cookies("realm_auth_token")
-	}
-	if token == "" {
-		authHeader := c.Get("Authorization")
-		if strings.HasPrefix(authHeader, "Bearer ") {
-			token = strings.TrimPrefix(authHeader, "Bearer ")
-		}
+// OAuthLinkTicket issues a short-lived, unforgeable ticket that lets the browser start an
+// OAuth flow which links the provider to the caller's account.
+func (h *AuthHandler) OAuthLinkTicket(c *fiber.Ctx) error {
+	claims, _ := c.Locals("user_claims").(*model.UserClaims)
+	userID, ok := getUserIDFromLocals(c)
+	if !ok || claims == nil {
+		return ErrorResponse(c, "Unauthorized", http.StatusUnauthorized)
 	}
 
-	if token != "" && h.pasetoSvc != nil {
-		claims, err := h.pasetoSvc.VerifyToken(token)
-		if err == nil && claims.ID != "" {
-			c.Cookie(&fiber.Cookie{
-				Name:     "oauth_link_user_google",
-				Value:    claims.ID,
-				MaxAge:   300,
-				HTTPOnly: true,
-				Secure:   h.cfg.Environment == "production",
-				SameSite: "Lax",
-			})
-		}
-	} else {
-		c.Cookie(&fiber.Cookie{
-			Name:     "oauth_link_user_google",
-			Value:    "",
-			MaxAge:   -1,
-			HTTPOnly: true,
-			Secure:   h.cfg.Environment == "production",
-			SameSite: "Lax",
-		})
+	user := &model.User{ID: userID, Email: claims.Email, Username: claims.Username, FullName: claims.FullName, Provider: claims.Provider}
+	ticket, err := h.pasetoSvc.GenerateDerivedToken(user, auth.PurposeOAuthLink, claims.Session(), "", oauthLinkTicketTTL)
+	if err != nil {
+		return internalError(c, "issue oauth link ticket", err)
 	}
-
-	c.Cookie(&fiber.Cookie{
-		Name:     "oauth_state_google",
-		Value:    state,
-		MaxAge:   300,
-		HTTPOnly: true,
-		Secure:   h.cfg.Environment == "production",
-		SameSite: "Lax",
+	return c.Status(http.StatusOK).JSON(fiber.Map{
+		"status":     "success",
+		"ticket":     ticket,
+		"expires_in": int(oauthLinkTicketTTL.Seconds()),
 	})
+}
 
-	url := h.oauthSvc.GetGoogleAuthURL(state)
-	if url == "" {
-		return ErrorResponse(c, "Google OAuth is not configured on this server", http.StatusNotImplemented)
+// UploadToken issues a short-lived token that is only accepted by the storage upload endpoint,
+// so browsers never need to hold the long-lived session token.
+func (h *AuthHandler) UploadToken(c *fiber.Ctx) error {
+	claims, _ := c.Locals("user_claims").(*model.UserClaims)
+	userID, ok := getUserIDFromLocals(c)
+	if !ok || claims == nil {
+		return ErrorResponse(c, "Unauthorized", http.StatusUnauthorized)
 	}
 
-	return c.Redirect(url, http.StatusTemporaryRedirect)
+	user := &model.User{ID: userID, Email: claims.Email, Username: claims.Username, FullName: claims.FullName, Provider: claims.Provider}
+	token, err := h.pasetoSvc.GenerateDerivedToken(user, auth.PurposeUpload, claims.Session(), "", uploadTokenTTL)
+	if err != nil {
+		return internalError(c, "issue upload token", err)
+	}
+	return c.Status(http.StatusOK).JSON(fiber.Map{
+		"status":     "success",
+		"token":      token,
+		"expires_in": int(uploadTokenTTL.Seconds()),
+	})
+}
+
+func randomState() (string, error) {
+	stateBytes := make([]byte, 16)
+	if _, err := rand.Read(stateBytes); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(stateBytes), nil
+}
+
+// startOAuth sets the state, link and nonce cookies and redirects to the provider.
+func (h *AuthHandler) startOAuth(c *fiber.Ctx, provider string, authURL func(state string) string) error {
+	state, err := randomState()
+	if err != nil {
+		return internalError(c, "generate oauth state", err)
+	}
+
+	// Linking requires a server-issued ticket; the raw session token is never accepted in the URL.
+	linkValue := ""
+	if ticket := c.Query("link"); ticket != "" && h.pasetoSvc != nil {
+		if _, err := h.pasetoSvc.VerifySession(c.Context(), ticket, auth.PurposeOAuthLink); err != nil {
+			return c.Redirect(h.frontendURL()+"/settings?error=link_expired", http.StatusTemporaryRedirect)
+		}
+		linkValue = ticket
+	}
+	h.setTempCookie(c, "oauth_link_"+provider, linkValue)
+
+	// The nonce is generated by the frontend and also kept in its own cookie; it binds the
+	// login result to the browser that started the flow (prevents login CSRF / session fixation).
+	nonce := c.Query("nonce")
+	if len(nonce) > maxNonceLength {
+		nonce = ""
+	}
+	h.setTempCookie(c, "oauth_nonce_"+provider, nonce)
+	h.setTempCookie(c, "oauth_state_"+provider, state)
+
+	target := authURL(state)
+	if target == "" {
+		return ErrorResponse(c, "OAuth provider is not configured on this server", http.StatusNotImplemented)
+	}
+	return c.Redirect(target, http.StatusTemporaryRedirect)
+}
+
+// finishOAuth validates state, then either links the provider or hands the frontend a one-time exchange code.
+func (h *AuthHandler) finishOAuth(c *fiber.Ctx, provider string, exchange func(ctx context.Context, code string) (*service.OAuthUserInfo, error)) error {
+	code := c.Query("code")
+	state := c.Query("state")
+	savedState := c.Cookies("oauth_state_" + provider)
+	linkTicket := c.Cookies("oauth_link_" + provider)
+	nonce := c.Cookies("oauth_nonce_" + provider)
+
+	h.setTempCookie(c, "oauth_link_"+provider, "")
+	h.setTempCookie(c, "oauth_state_"+provider, "")
+	h.setTempCookie(c, "oauth_nonce_"+provider, "")
+
+	frontendURL := h.frontendURL()
+
+	if code == "" || state == "" || savedState == "" || subtle.ConstantTimeCompare([]byte(state), []byte(savedState)) != 1 {
+		return c.Redirect(frontendURL+"/login?error=oauth_state", http.StatusTemporaryRedirect)
+	}
+
+	userInfo, err := exchange(c.Context(), code)
+	if err != nil {
+		log.Printf("[Auth] %s oauth exchange failed: %v", provider, err)
+		return c.Redirect(frontendURL+"/login?error=oauth_failed", http.StatusTemporaryRedirect)
+	}
+
+	// Linking to an existing, authenticated account
+	if linkTicket != "" {
+		claims, err := h.pasetoSvc.VerifySession(c.Context(), linkTicket, auth.PurposeOAuthLink)
+		if err != nil {
+			return c.Redirect(frontendURL+"/settings?error=link_expired", http.StatusTemporaryRedirect)
+		}
+		linkUserID, err := uuid.Parse(claims.ID)
+		if err != nil {
+			return c.Redirect(frontendURL+"/settings?error=link_expired", http.StatusTemporaryRedirect)
+		}
+		if linkErr := h.authSvc.LinkOAuthAccount(c.Context(), linkUserID, userInfo); linkErr != nil {
+			errCode := "link_failed"
+			if errors.Is(linkErr, repository.ErrOAuthAccountLinked) {
+				errCode = "already_linked"
+			} else {
+				log.Printf("[Auth] %s link failed: %v", provider, linkErr)
+			}
+			return c.Redirect(frontendURL+"/settings?error="+errCode, http.StatusTemporaryRedirect)
+		}
+		return c.Redirect(frontendURL+"/settings?linked="+provider, http.StatusTemporaryRedirect)
+	}
+
+	user, err := h.authSvc.ResolveOAuthUser(c.Context(), userInfo)
+	if err != nil {
+		errCode := "oauth_failed"
+		switch {
+		case errors.Is(err, service.ErrAccountDeactivated):
+			errCode = "account_deactivated"
+		case errors.Is(err, service.ErrOAuthEmailConflict):
+			errCode = "email_conflict"
+		case errors.Is(err, service.ErrUnverifiedOAuthEmail):
+			errCode = "email_unverified"
+		default:
+			log.Printf("[Auth] %s oauth login failed: %v", provider, err)
+		}
+		return c.Redirect(frontendURL+"/login?error="+errCode, http.StatusTemporaryRedirect)
+	}
+
+	// Hand back a short-lived, single-use code instead of the session token itself.
+	exchangeCode, err := h.pasetoSvc.GenerateDerivedToken(user, auth.PurposeOAuthExchange, "", nonce, oauthExchangeTTL)
+	if err != nil {
+		log.Printf("[Auth] failed to issue oauth exchange code: %v", err)
+		return c.Redirect(frontendURL+"/login?error=oauth_failed", http.StatusTemporaryRedirect)
+	}
+
+	return c.Redirect(frontendURL+"/api/auth/callback?code="+url.QueryEscape(exchangeCode), http.StatusTemporaryRedirect)
+}
+
+// ExchangeOAuthCode trades a one-time OAuth exchange code (plus the browser's nonce) for a session,
+// or a 2FA challenge when the account requires it.
+func (h *AuthHandler) ExchangeOAuthCode(c *fiber.Ctx) error {
+	var input struct {
+		Code  string `json:"code"`
+		Nonce string `json:"nonce"`
+	}
+	if err := c.BodyParser(&input); err != nil || input.Code == "" {
+		return ErrorResponse(c, "Exchange code is required.", http.StatusBadRequest)
+	}
+
+	claims, err := h.pasetoSvc.VerifyToken(input.Code)
+	if err != nil || claims.Purpose != auth.PurposeOAuthExchange {
+		return ErrorResponse(c, "Invalid or expired sign-in code. Please try again.", http.StatusUnauthorized)
+	}
+	if claims.Nonce == "" || subtle.ConstantTimeCompare([]byte(claims.Nonce), []byte(input.Nonce)) != 1 {
+		return ErrorResponse(c, "This sign-in was not started from this browser. Please try again.", http.StatusUnauthorized)
+	}
+	if !h.usedExchanges.consume(claims.TokenID, claims.ExpiresAt) {
+		return ErrorResponse(c, "This sign-in code has already been used.", http.StatusUnauthorized)
+	}
+
+	userID, err := uuid.Parse(claims.ID)
+	if err != nil {
+		return ErrorResponse(c, "Invalid or expired sign-in code. Please try again.", http.StatusUnauthorized)
+	}
+
+	resp, err := h.authSvc.IssueSessionForUser(c.Context(), userID)
+	if err != nil {
+		if errors.Is(err, service.ErrAccountDeactivated) {
+			return ErrorResponse(c, "Your account has been deactivated. Please contact an administrator.", http.StatusForbidden)
+		}
+		if errors.Is(err, repository.ErrUserNotFound) {
+			return ErrorResponse(c, "Invalid or expired sign-in code. Please try again.", http.StatusUnauthorized)
+		}
+		return internalError(c, "oauth exchange", err)
+	}
+
+	return c.Status(http.StatusOK).JSON(resp)
+}
+
+func (h *AuthHandler) GoogleLogin(c *fiber.Ctx) error {
+	return h.startOAuth(c, "google", h.oauthSvc.GetGoogleAuthURL)
 }
 
 func (h *AuthHandler) GoogleCallback(c *fiber.Ctx) error {
-	code := c.Query("code")
-	state := c.Query("state")
-	savedState := c.Cookies("oauth_state_google")
-	linkUserIDStr := c.Cookies("oauth_link_user_google")
-
-	// Clear link cookie
-	c.Cookie(&fiber.Cookie{
-		Name:     "oauth_link_user_google",
-		Value:    "",
-		MaxAge:   -1,
-		HTTPOnly: true,
-		Secure:   h.cfg.Environment == "production",
-		SameSite: "Lax",
-	})
-
-	frontendURL := h.cfg.FrontendURL
-	if frontendURL == "" {
-		frontendURL = "http://localhost:3000"
-	}
-
-	if code == "" || state == "" || savedState == "" || state != savedState {
-		return ErrorResponse(c, "Invalid OAuth state or authorization code", http.StatusBadRequest)
-	}
-
-	userInfo, err := h.oauthSvc.HandleGoogleCallback(c.Context(), code)
-	if err != nil {
-		return ErrorResponse(c, fmt.Sprintf("Google authentication failed: %v", err), http.StatusBadRequest)
-	}
-
-	// If linking to existing account
-	if linkUserIDStr != "" {
-		linkUserID, parseErr := uuid.Parse(linkUserIDStr)
-		if parseErr == nil {
-			if linkErr := h.authSvc.LinkOAuthAccount(c.Context(), linkUserID, userInfo); linkErr != nil {
-				return c.Redirect(fmt.Sprintf("%s/settings?error=%s", frontendURL, url.QueryEscape(linkErr.Error())), http.StatusTemporaryRedirect)
-			}
-			return c.Redirect(frontendURL+"/settings?linked=google", http.StatusTemporaryRedirect)
-		}
-	}
-
-	authResp, err := h.authSvc.HandleOAuthLogin(c.Context(), userInfo)
-	if err != nil {
-		return ErrorResponse(c, fmt.Sprintf("Account creation/linking failed: %v", err), http.StatusInternalServerError)
-	}
-
-	redirectURI := fmt.Sprintf("%s/api/auth/callback?token=%s", frontendURL, url.QueryEscape(authResp.Token))
-	return c.Redirect(redirectURI, http.StatusTemporaryRedirect)
+	return h.finishOAuth(c, "google", h.oauthSvc.HandleGoogleCallback)
 }
 
 func (h *AuthHandler) GitHubLogin(c *fiber.Ctx) error {
-	stateBytes := make([]byte, 16)
-	_, _ = rand.Read(stateBytes)
-	state := hex.EncodeToString(stateBytes)
-
-	// Check if linking from an authenticated session
-	token := c.Query("token")
-	if token == "" {
-		token = c.Cookies("realm_auth_token")
-	}
-	if token == "" {
-		authHeader := c.Get("Authorization")
-		if strings.HasPrefix(authHeader, "Bearer ") {
-			token = strings.TrimPrefix(authHeader, "Bearer ")
-		}
-	}
-
-	if token != "" && h.pasetoSvc != nil {
-		claims, err := h.pasetoSvc.VerifyToken(token)
-		if err == nil && claims.ID != "" {
-			c.Cookie(&fiber.Cookie{
-				Name:     "oauth_link_user_github",
-				Value:    claims.ID,
-				MaxAge:   300,
-				HTTPOnly: true,
-				Secure:   h.cfg.Environment == "production",
-				SameSite: "Lax",
-			})
-		}
-	} else {
-		c.Cookie(&fiber.Cookie{
-			Name:     "oauth_link_user_github",
-			Value:    "",
-			MaxAge:   -1,
-			HTTPOnly: true,
-			Secure:   h.cfg.Environment == "production",
-			SameSite: "Lax",
-		})
-	}
-
-	c.Cookie(&fiber.Cookie{
-		Name:     "oauth_state_github",
-		Value:    state,
-		MaxAge:   300,
-		HTTPOnly: true,
-		Secure:   h.cfg.Environment == "production",
-		SameSite: "Lax",
-	})
-
-	url := h.oauthSvc.GetGitHubAuthURL(state)
-	if url == "" {
-		return ErrorResponse(c, "GitHub OAuth is not configured on this server", http.StatusNotImplemented)
-	}
-
-	return c.Redirect(url, http.StatusTemporaryRedirect)
+	return h.startOAuth(c, "github", h.oauthSvc.GetGitHubAuthURL)
 }
 
 func (h *AuthHandler) GitHubCallback(c *fiber.Ctx) error {
-	code := c.Query("code")
-	state := c.Query("state")
-	savedState := c.Cookies("oauth_state_github")
-	linkUserIDStr := c.Cookies("oauth_link_user_github")
-
-	// Clear link cookie
-	c.Cookie(&fiber.Cookie{
-		Name:     "oauth_link_user_github",
-		Value:    "",
-		MaxAge:   -1,
-		HTTPOnly: true,
-		Secure:   h.cfg.Environment == "production",
-		SameSite: "Lax",
-	})
-
-	frontendURL := h.cfg.FrontendURL
-	if frontendURL == "" {
-		frontendURL = "http://localhost:3000"
-	}
-
-	if code == "" || state == "" || savedState == "" || state != savedState {
-		return ErrorResponse(c, "Invalid OAuth state or authorization code", http.StatusBadRequest)
-	}
-
-	userInfo, err := h.oauthSvc.HandleGitHubCallback(c.Context(), code)
-	if err != nil {
-		return ErrorResponse(c, fmt.Sprintf("GitHub authentication failed: %v", err), http.StatusBadRequest)
-	}
-
-	// If linking to existing account
-	if linkUserIDStr != "" {
-		linkUserID, parseErr := uuid.Parse(linkUserIDStr)
-		if parseErr == nil {
-			if linkErr := h.authSvc.LinkOAuthAccount(c.Context(), linkUserID, userInfo); linkErr != nil {
-				return c.Redirect(fmt.Sprintf("%s/settings?error=%s", frontendURL, url.QueryEscape(linkErr.Error())), http.StatusTemporaryRedirect)
-			}
-			return c.Redirect(frontendURL+"/settings?linked=github", http.StatusTemporaryRedirect)
-		}
-	}
-
-	authResp, err := h.authSvc.HandleOAuthLogin(c.Context(), userInfo)
-	if err != nil {
-		return ErrorResponse(c, fmt.Sprintf("Account creation/linking failed: %v", err), http.StatusInternalServerError)
-	}
-
-	redirectURI := fmt.Sprintf("%s/api/auth/callback?token=%s", frontendURL, url.QueryEscape(authResp.Token))
-	return c.Redirect(redirectURI, http.StatusTemporaryRedirect)
+	return h.finishOAuth(c, "github", h.oauthSvc.HandleGitHubCallback)
 }
 
 func (h *AuthHandler) CheckAvailability(c *fiber.Ctx) error {
@@ -356,7 +492,7 @@ func (h *AuthHandler) CheckAvailability(c *fiber.Ctx) error {
 
 	resp, err := h.authSvc.CheckAvailability(c.Context(), username, email)
 	if err != nil {
-		return ErrorResponse(c, fmt.Sprintf("Failed to check availability: %v", err), http.StatusInternalServerError)
+		return internalError(c, "check availability", err)
 	}
 
 	return c.Status(http.StatusOK).JSON(resp)
@@ -373,11 +509,12 @@ func (h *AuthHandler) SetPassword(c *fiber.Ctx) error {
 		return ErrorResponse(c, "Invalid request body. Expected JSON.", http.StatusBadRequest)
 	}
 
-	if err := h.authSvc.SetPassword(c.Context(), userID, input); err != nil {
-		if errors.Is(err, service.ErrPasswordTooShort) || errors.Is(err, service.ErrCurrentPasswordReq) || errors.Is(err, service.ErrCurrentPasswordBad) {
+	if err := h.authSvc.SetPassword(sessionContext(c), userID, input); err != nil {
+		if errors.Is(err, service.ErrPasswordTooShort) || errors.Is(err, service.ErrPasswordTooLong) ||
+			errors.Is(err, service.ErrCurrentPasswordReq) || errors.Is(err, service.ErrCurrentPasswordBad) {
 			return ErrorResponse(c, err.Error(), http.StatusBadRequest)
 		}
-		return ErrorResponse(c, fmt.Sprintf("Failed to set password: %v", err), http.StatusInternalServerError)
+		return internalError(c, "set password", err)
 	}
 
 	return c.Status(http.StatusOK).JSON(fiber.Map{
@@ -401,13 +538,34 @@ func (h *AuthHandler) UnlinkOAuth(c *fiber.Ctx) error {
 		if errors.Is(err, repository.ErrCannotUnlinkLastAuth) {
 			return ErrorResponse(c, err.Error(), http.StatusBadRequest)
 		}
-		return ErrorResponse(c, fmt.Sprintf("Failed to unlink account: %v", err), http.StatusInternalServerError)
+		return internalError(c, "unlink oauth", err)
 	}
 
 	return c.Status(http.StatusOK).JSON(fiber.Map{
 		"status":  "success",
 		"message": provider + " account unlinked successfully",
 	})
+}
+
+// twoFactorError maps known 2FA service errors to client-safe responses.
+func twoFactorError(c *fiber.Ctx, op string, err error, fallbackStatus int) error {
+	switch {
+	case errors.Is(err, service.Err2FATooManyAttempts):
+		return ErrorResponse(c, err.Error(), http.StatusTooManyRequests)
+	case errors.Is(err, service.ErrAccountDeactivated):
+		return ErrorResponse(c, "Your account has been deactivated. Please contact an administrator.", http.StatusForbidden)
+	case errors.Is(err, service.Err2FASessionInvalid),
+		errors.Is(err, service.Err2FANotActive),
+		errors.Is(err, service.Err2FAInvalidCode),
+		errors.Is(err, service.Err2FAAlreadyEnabled),
+		errors.Is(err, service.Err2FANoPendingSecret),
+		errors.Is(err, service.Err2FASetupCodeInvalid),
+		errors.Is(err, service.Err2FANotEnabled),
+		errors.Is(err, service.Err2FADisableDenied):
+		return ErrorResponse(c, err.Error(), fallbackStatus)
+	default:
+		return internalError(c, op, err)
+	}
 }
 
 func (h *AuthHandler) Verify2FA(c *fiber.Ctx) error {
@@ -422,7 +580,7 @@ func (h *AuthHandler) Verify2FA(c *fiber.Ctx) error {
 
 	resp, err := h.authSvc.Verify2FA(c.Context(), input.TempToken, input.Code)
 	if err != nil {
-		return ErrorResponse(c, err.Error(), http.StatusUnauthorized)
+		return twoFactorError(c, "verify 2fa", err, http.StatusUnauthorized)
 	}
 
 	return c.Status(http.StatusOK).JSON(resp)
@@ -436,7 +594,10 @@ func (h *AuthHandler) Setup2FA(c *fiber.Ctx) error {
 
 	resp, err := h.authSvc.Setup2FA(c.Context(), userID)
 	if err != nil {
-		return ErrorResponse(c, fmt.Sprintf("Failed to setup 2FA: %v", err), http.StatusInternalServerError)
+		if errors.Is(err, service.Err2FAAlreadyEnabled) {
+			return ErrorResponse(c, err.Error(), http.StatusConflict)
+		}
+		return internalError(c, "setup 2fa", err)
 	}
 
 	return c.Status(http.StatusOK).JSON(fiber.Map{
@@ -462,9 +623,9 @@ func (h *AuthHandler) Enable2FA(c *fiber.Ctx) error {
 		return ErrorResponse(c, "Verification code is required.", http.StatusBadRequest)
 	}
 
-	resp, err := h.authSvc.Enable2FA(c.Context(), userID, input.Code, input.Secret)
+	resp, err := h.authSvc.Enable2FA(sessionContext(c), userID, input.Code, "")
 	if err != nil {
-		return ErrorResponse(c, err.Error(), http.StatusBadRequest)
+		return twoFactorError(c, "enable 2fa", err, http.StatusBadRequest)
 	}
 
 	return c.Status(http.StatusOK).JSON(resp)
@@ -485,8 +646,8 @@ func (h *AuthHandler) Disable2FA(c *fiber.Ctx) error {
 		return ErrorResponse(c, "A valid 2FA code or password is required to disable two-factor authentication.", http.StatusBadRequest)
 	}
 
-	if err := h.authSvc.Disable2FA(c.Context(), userID, input.Code, input.Password); err != nil {
-		return ErrorResponse(c, err.Error(), http.StatusBadRequest)
+	if err := h.authSvc.Disable2FA(sessionContext(c), userID, input.Code, input.Password); err != nil {
+		return twoFactorError(c, "disable 2fa", err, http.StatusBadRequest)
 	}
 
 	return c.Status(http.StatusOK).JSON(fiber.Map{
@@ -494,6 +655,3 @@ func (h *AuthHandler) Disable2FA(c *fiber.Ctx) error {
 		"message": "Two-factor authentication has been disabled successfully",
 	})
 }
-
-
-
