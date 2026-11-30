@@ -61,7 +61,7 @@ func (s *TokenServer) ListTokens(ctx context.Context, req *realmv1.ListTokensReq
 
 	tokens, err := s.tokenSvc.List(ctx)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "Failed to list tokens: %v", err)
+		return nil, internalStatus("Failed to list tokens", err)
 	}
 
 	protoTokens := make([]*realmv1.APIToken, len(tokens))
@@ -89,6 +89,15 @@ func (s *TokenServer) CreateToken(ctx context.Context, req *realmv1.CreateTokenR
 		expiresIn = time.Duration(*req.ExpiresInSeconds) * time.Second
 	}
 
+	// An empty scope list becomes a wildcard token in the service, so check it as such
+	requestedScopes := req.GetScopes()
+	if len(requestedScopes) == 0 {
+		requestedScopes = []string{"*"}
+	}
+	if err := ensureDelegable(ctx, s.adminRepo, requestedScopes); err != nil {
+		return nil, err
+	}
+
 	input := model.TokenCreateInput{
 		Name:         name,
 		Scopes:       req.GetScopes(),
@@ -98,7 +107,7 @@ func (s *TokenServer) CreateToken(ctx context.Context, req *realmv1.CreateTokenR
 
 	result, err := s.tokenSvc.Create(ctx, input)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "Failed to create token: %v", err)
+		return nil, internalStatus("Failed to create token", err)
 	}
 
 	return &realmv1.CreateTokenResponse{
@@ -118,7 +127,7 @@ func (s *TokenServer) RevokeToken(ctx context.Context, req *realmv1.RevokeTokenR
 	}
 
 	if err := s.tokenSvc.Revoke(ctx, tokenID); err != nil {
-		return nil, status.Errorf(codes.Internal, "Failed to revoke token: %v", err)
+		return nil, internalStatus("Failed to revoke token", err)
 	}
 
 	return &realmv1.RevokeTokenResponse{
