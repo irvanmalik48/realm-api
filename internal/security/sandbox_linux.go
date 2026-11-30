@@ -1,10 +1,11 @@
+//go:build linux
+
 package security
 
 import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"runtime"
 
 	"github.com/shoenig/go-landlock"
 )
@@ -12,11 +13,6 @@ import (
 // ApplyLandlockSandbox restricts the process filesystem access using Linux Landlock LSM.
 // It confines filesystem mutations strictly to the configured storage directory and /tmp.
 func ApplyLandlockSandbox(storageDir string) error {
-	if runtime.GOOS != "linux" {
-		slog.Debug("Landlock sandboxing skipped: OS is not Linux", "os", runtime.GOOS)
-		return nil
-	}
-
 	cleanStorageDir := filepath.Clean(storageDir)
 	_ = os.MkdirAll(cleanStorageDir, 0750)
 
