@@ -28,6 +28,7 @@ type ServerDeps struct {
 	TokenRepo     repository.TokenRepository
 	AdminRepo     repository.AdminRepository
 	PasteRepo     repository.PasteRepository
+	Paseto        auth.PasetoService
 }
 
 // NewServer creates and configures a new gRPC server with all services and interceptors registered.
@@ -58,6 +59,7 @@ func NewServer(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *grpc.S
 	var storageEngine storage.Engine
 	var tokenCache *auth.TokenCache
 	var tokenLimiter *auth.TokenRateLimiter
+	var pasetoSvc auth.PasetoService
 
 	if len(deps) > 0 && deps[0] != nil {
 		storageEngine = deps[0].StorageEngine
@@ -69,6 +71,7 @@ func NewServer(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *grpc.S
 		if deps[0].AdminRepo != nil {
 			adminRepo = deps[0].AdminRepo
 		}
+		pasetoSvc = deps[0].Paseto
 		if deps[0].PasteRepo != nil {
 			pasteRepo = deps[0].PasteRepo
 		}
@@ -89,9 +92,15 @@ func NewServer(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *grpc.S
 		tokenLimiter = auth.NewTokenRateLimiter()
 	}
 
-	pasetoSvc, err := auth.NewPasetoService(cfg.PASETOSymmetricKey)
-	if err != nil {
-		panic(err)
+	if pasetoSvc == nil {
+		var err error
+		pasetoSvc, err = auth.NewPasetoService(cfg.PASETOSymmetricKey)
+		if err != nil {
+			panic(err)
+		}
+		if userRepo != nil {
+			pasetoSvc.SetSessionStore(userRepo)
+		}
 	}
 
 	lastFMSvc := service.NewLastFMService(cfg.LastFMAPIKey, cfg.LastFMAPISecret)
@@ -122,16 +131,17 @@ func NewServer(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *grpc.S
 		),
 		grpc.ChainStreamInterceptor(
 			interceptors.ErrorStreamInterceptor(),
+			interceptors.AuthStreamInterceptor(pasetoSvc, tokenSvc, tokenLimiter),
 		),
 	)
 
 	// Register services
-	realmv1.RegisterHealthServiceServer(server, grpcServer.NewHealthServer(db))
+	realmv1.RegisterHealthServiceServer(server, grpcServer.NewHealthServer(db, adminRepo))
 	realmv1.RegisterAuthServiceServer(server, grpcServer.NewAuthServer(authSvc))
-	realmv1.RegisterContactServiceServer(server, grpcServer.NewContactServer(contactSvc))
+	realmv1.RegisterContactServiceServer(server, grpcServer.NewContactServer(contactSvc, adminRepo))
 	realmv1.RegisterLastFMServiceServer(server, grpcServer.NewLastFMServer(cfg, lastFMSvc))
 	realmv1.RegisterStorageServiceServer(server, grpcServer.NewStorageServer(cfg, storageSvc, adminRepo))
-	realmv1.RegisterReactionServiceServer(server, grpcServer.NewReactionServer(reactionSvc))
+	realmv1.RegisterReactionServiceServer(server, grpcServer.NewReactionServer(reactionSvc, adminRepo))
 	realmv1.RegisterCommentServiceServer(server, grpcServer.NewCommentServer(commentSvc, adminRepo))
 	realmv1.RegisterAdminRBACServiceServer(server, grpcServer.NewAdminServer(adminRepo))
 	realmv1.RegisterLogServiceServer(server, grpcServer.NewLogServer(logRepo, adminRepo))
@@ -154,8 +164,10 @@ func NewServer(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *grpc.S
 	standardHealthServer.SetServingStatus("realm.v1.TokenService", healthpb.HealthCheckResponse_SERVING)
 	standardHealthServer.SetServingStatus("realm.v1.PasteService", healthpb.HealthCheckResponse_SERVING)
 
-	// Enable gRPC Server Reflection for debugging and developer tooling
-	reflection.Register(server)
+	// gRPC Server Reflection is only enabled outside production; it lets anyone enumerate every RPC
+	if cfg.Environment != "production" {
+		reflection.Register(server)
+	}
 
 	return server
 }
