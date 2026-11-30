@@ -83,10 +83,21 @@ func RequireToken(svc service.TokenService, limiter *auth.TokenRateLimiter, requ
 
 // RequireTokenOrUserAuth validates either an API token (with required scopes) or a valid PASETO user session with admin verification
 func RequireTokenOrUserAuth(svc service.TokenService, pasetoSvc auth.PasetoService, adminRepo repository.AdminRepository, limiter *auth.TokenRateLimiter, requiredScopes ...string) fiber.Handler {
+	return requireTokenOrUserAuth(svc, pasetoSvc, adminRepo, limiter, []string{auth.PurposeAuth}, requiredScopes)
+}
+
+// RequireTokenOrUploadAuth is RequireTokenOrUserAuth that additionally accepts short-lived "upload" tokens,
+// which browsers may hold instead of the full session token.
+func RequireTokenOrUploadAuth(svc service.TokenService, pasetoSvc auth.PasetoService, adminRepo repository.AdminRepository, limiter *auth.TokenRateLimiter, requiredScopes ...string) fiber.Handler {
+	return requireTokenOrUserAuth(svc, pasetoSvc, adminRepo, limiter, []string{auth.PurposeAuth, auth.PurposeUpload}, requiredScopes)
+}
+
+func requireTokenOrUserAuth(svc service.TokenService, pasetoSvc auth.PasetoService, adminRepo repository.AdminRepository, limiter *auth.TokenRateLimiter, purposes []string, requiredScopes []string) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		rawToken := ExtractRawToken(c)
+		fromCookie := false
 		if rawToken == "" {
-			rawToken = ExtractUserRawToken(c)
+			rawToken, fromCookie = extractUserToken(c)
 		}
 
 		if rawToken == "" {
@@ -133,16 +144,14 @@ func RequireTokenOrUserAuth(svc service.TokenService, pasetoSvc auth.PasetoServi
 
 		// 2. Check User Auth (PASETO) token
 		if pasetoSvc != nil {
-			claims, err := pasetoSvc.VerifyToken(rawToken)
+			if csrfBlocked(c, fromCookie) {
+				return nil
+			}
+			claims, err := pasetoSvc.VerifySession(c.Context(), rawToken, purposes...)
+			if err != nil && (errors.Is(err, auth.ErrSessionUnavailable) || errors.Is(err, auth.ErrWrongPurpose)) {
+				return sessionErrorResponse(c, err)
+			}
 			if err == nil && claims != nil {
-				// Disallow 2FA challenge tokens
-				if claims.Purpose == "2fa_challenge" {
-					return handler.ErrorResponse(c, "Unauthorized: two-factor authentication verification required", http.StatusUnauthorized)
-				}
-				if claims.Purpose != "auth" {
-					return handler.ErrorResponse(c, "Unauthorized: invalid authentication session", http.StatusUnauthorized)
-				}
-
 				userID, err := uuid.Parse(claims.ID)
 				if err == nil {
 					// Verify administrator permissions if requiredScopes are specified
@@ -176,8 +185,7 @@ func RequireTokenOrUserAuth(svc service.TokenService, pasetoSvc auth.PasetoServi
 						c.Locals("admin", admin)
 					}
 
-					c.Locals("user_claims", claims)
-					c.Locals("user_id", userID)
+					setUserLocals(c, claims, userID)
 					return c.Next()
 				}
 			}
