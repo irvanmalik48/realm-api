@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
@@ -11,28 +12,73 @@ import (
 	"github.com/irvanmalik48/realm-api/internal/model"
 )
 
+const authCookieName = "realm_auth_token"
+
 // ExtractUserRawToken extracts token from Bearer auth, X-Auth-Token header, or realm_auth_token cookie
 func ExtractUserRawToken(c *fiber.Ctx) string {
+	tok, _ := extractUserToken(c)
+	return tok
+}
+
+// extractUserToken also reports whether the token came from a cookie (ambient credential).
+func extractUserToken(c *fiber.Ctx) (string, bool) {
 	authHeader := c.Get("Authorization")
 	if strings.HasPrefix(authHeader, "Bearer ") {
-		return strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+		return strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer ")), false
 	}
 
 	if tok := c.Get("X-Auth-Token"); tok != "" {
-		return strings.TrimSpace(tok)
+		return strings.TrimSpace(tok), false
 	}
 
-	if tok := c.Cookies("realm_auth_token"); tok != "" {
-		return strings.TrimSpace(tok)
+	if tok := c.Cookies(authCookieName); tok != "" {
+		return strings.TrimSpace(tok), true
 	}
 
-	return ""
+	return "", false
 }
 
-// RequireUserAuth validates PASETO bearer token for protected user endpoints
-func RequireUserAuth(pasetoSvc auth.PasetoService) fiber.Handler {
+// csrfBlocked blocks state-changing requests that authenticate only through an ambient cookie
+// unless they carry a custom header, which a cross-site form or image cannot set.
+// It reports whether the request was rejected (a response has already been written).
+func csrfBlocked(c *fiber.Ctx, fromCookie bool) bool {
+	if !fromCookie {
+		return false
+	}
+	switch c.Method() {
+	case fiber.MethodGet, fiber.MethodHead, fiber.MethodOptions:
+		return false
+	}
+	if c.Get("X-Realm-Request") == "" && c.Get("X-Requested-With") == "" {
+		_ = handler.ErrorResponse(c, "Missing required request security header", http.StatusForbidden)
+		return true
+	}
+	return false
+}
+
+func sessionErrorResponse(c *fiber.Ctx, err error) error {
+	switch {
+	case errors.Is(err, auth.ErrSessionUnavailable):
+		return handler.ErrorResponse(c, "Authentication service temporarily unavailable", http.StatusServiceUnavailable)
+	case errors.Is(err, auth.ErrWrongPurpose):
+		return handler.ErrorResponse(c, "Unauthorized: token is not valid for this endpoint", http.StatusUnauthorized)
+	default:
+		return handler.ErrorResponse(c, "Unauthorized: invalid or expired session", http.StatusUnauthorized)
+	}
+}
+
+func setUserLocals(c *fiber.Ctx, claims *model.UserClaims, userID uuid.UUID) {
+	c.Locals("user_claims", claims)
+	c.Locals("user_id", userID)
+	c.Locals("session_id", claims.Session())
+	c.SetUserContext(auth.WithSessionID(c.UserContext(), claims.Session()))
+}
+
+// RequireUserAuth validates a PASETO session token for protected user endpoints.
+// Only "auth" tokens are accepted unless other purposes are listed explicitly.
+func RequireUserAuth(pasetoSvc auth.PasetoService, purposes ...string) fiber.Handler {
 	return func(c *fiber.Ctx) error {
-		rawToken := ExtractUserRawToken(c)
+		rawToken, fromCookie := extractUserToken(c)
 		if rawToken == "" {
 			return handler.ErrorResponse(c, "Unauthorized: missing authentication token", http.StatusUnauthorized)
 		}
@@ -41,13 +87,13 @@ func RequireUserAuth(pasetoSvc auth.PasetoService) fiber.Handler {
 			return handler.ErrorResponse(c, "Authentication service unavailable", http.StatusServiceUnavailable)
 		}
 
-		claims, err := pasetoSvc.VerifyToken(rawToken)
-		if err != nil {
-			return handler.ErrorResponse(c, "Unauthorized: invalid or expired session", http.StatusUnauthorized)
+		if csrfBlocked(c, fromCookie) {
+			return nil
 		}
 
-		if claims.Purpose == "2fa_challenge" {
-			return handler.ErrorResponse(c, "Unauthorized: two-factor authentication verification required", http.StatusUnauthorized)
+		claims, err := pasetoSvc.VerifySession(c.Context(), rawToken, purposes...)
+		if err != nil {
+			return sessionErrorResponse(c, err)
 		}
 
 		userID, err := uuid.Parse(claims.ID)
@@ -55,8 +101,7 @@ func RequireUserAuth(pasetoSvc auth.PasetoService) fiber.Handler {
 			return handler.ErrorResponse(c, "Unauthorized: invalid user identifier in token", http.StatusUnauthorized)
 		}
 
-		c.Locals("user_claims", claims)
-		c.Locals("user_id", userID)
+		setUserLocals(c, claims, userID)
 		return c.Next()
 	}
 }
@@ -66,10 +111,9 @@ func OptionalUserAuth(pasetoSvc auth.PasetoService) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		rawToken := ExtractUserRawToken(c)
 		if rawToken != "" && pasetoSvc != nil {
-			if claims, err := pasetoSvc.VerifyToken(rawToken); err == nil && claims.Purpose != "2fa_challenge" {
+			if claims, err := pasetoSvc.VerifySession(c.Context(), rawToken); err == nil {
 				if userID, err := uuid.Parse(claims.ID); err == nil {
-					c.Locals("user_claims", claims)
-					c.Locals("user_id", userID)
+					setUserLocals(c, claims, userID)
 				}
 			}
 		}
@@ -94,4 +138,3 @@ func GetAuthenticatedUserID(c *fiber.Ctx) (uuid.UUID, bool) {
 	}
 	return uuid.Nil, false
 }
-
