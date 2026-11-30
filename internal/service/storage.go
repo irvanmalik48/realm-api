@@ -28,7 +28,7 @@ var (
 type StorageService interface {
 	Upload(ctx context.Context, filename string, reader io.Reader, explicitContentType string) (*model.FileDTO, error)
 	Get(ctx context.Context, id uuid.UUID) (*model.FileRecord, io.ReadCloser, error)
-	GetAsWebP(ctx context.Context, id uuid.UUID) (*model.FileRecord, io.Reader, error)
+	GetAsWebP(ctx context.Context, id uuid.UUID) (*model.FileRecord, io.ReadCloser, error)
 	GetInfo(ctx context.Context, id uuid.UUID) (*model.FileDTO, error)
 	Delete(ctx context.Context, id uuid.UUID) error
 	GetImageMetadataFromURL(ctx context.Context, targetURL string) (*storage.ImageMetadata, error)
@@ -219,7 +219,7 @@ func (s *storageService) Get(ctx context.Context, id uuid.UUID) (*model.FileReco
 	return record, readCloser, nil
 }
 
-func (s *storageService) GetAsWebP(ctx context.Context, id uuid.UUID) (*model.FileRecord, io.Reader, error) {
+func (s *storageService) GetAsWebP(ctx context.Context, id uuid.UUID) (*model.FileRecord, io.ReadCloser, error) {
 	var record *model.FileRecord
 	var err error
 
@@ -264,7 +264,7 @@ func (s *storageService) GetAsWebP(ctx context.Context, id uuid.UUID) (*model.Fi
 		if _, err := io.Copy(buf, readCloser); err != nil {
 			return nil, nil, err
 		}
-		return record, buf, nil
+		return record, io.NopCloser(buf), nil
 	}
 
 	// 3. Convert to WebP
@@ -281,7 +281,7 @@ func (s *storageService) GetAsWebP(ctx context.Context, id uuid.UUID) (*model.Fi
 	convertedRecord.ContentType = "image/webp"
 	convertedRecord.Filename = strings.TrimSuffix(record.Filename, filepath.Ext(record.Filename)) + ".webp"
 
-	return &convertedRecord, &webpBuf, nil
+	return &convertedRecord, io.NopCloser(&webpBuf), nil
 }
 
 func (s *storageService) GetInfo(ctx context.Context, id uuid.UUID) (*model.FileDTO, error) {
@@ -462,7 +462,10 @@ func (s *storageService) ProcessAsync(ctx context.Context, fileID uuid.UUID, gen
 
 	// 2. Pre-generate WebP format if requested
 	if generateWebP && storage.IsImageMime(record.ContentType) {
-		_, _, err := s.GetAsWebP(ctx, fileID)
+		_, rc, err := s.GetAsWebP(ctx, fileID)
+		if rc != nil {
+			_ = rc.Close()
+		}
 		if err != nil && !errors.Is(err, ErrUnsupportedFormat) {
 			slog.Warn("Async WebP pre-generation failed", "file_id", fileID, "error", err)
 		}
