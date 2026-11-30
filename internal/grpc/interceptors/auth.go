@@ -2,6 +2,7 @@ package interceptors
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"github.com/google/uuid"
@@ -50,6 +51,68 @@ func RequireUserID(ctx context.Context) (uuid.UUID, error) {
 	return id, nil
 }
 
+// authenticate parses credentials (PASETO session or API token) from gRPC metadata and returns an
+// enriched context. Missing or invalid credentials leave the context anonymous; handlers decide whether
+// authentication is required. Failures to check session state fail closed with Unavailable.
+func authenticate(ctx context.Context, pasetoSvc auth.PasetoService, tokenSvc service.TokenService, tokenLimiter *auth.TokenRateLimiter) (context.Context, error) {
+	md, ok := metadata.FromIncomingContext(ctx)
+	if !ok {
+		return ctx, nil
+	}
+
+	var rawToken string
+	if vals := md.Get("authorization"); len(vals) > 0 {
+		authHeader := vals[0]
+		if strings.HasPrefix(authHeader, "Bearer ") {
+			rawToken = strings.TrimPrefix(authHeader, "Bearer ")
+		} else {
+			rawToken = authHeader
+		}
+	} else if vals := md.Get("x-api-token"); len(vals) > 0 {
+		rawToken = vals[0]
+	}
+
+	rawToken = strings.TrimSpace(rawToken)
+	if rawToken == "" {
+		return ctx, nil
+	}
+
+	// Check if it's an API token (starts with realm_tok_)
+	if strings.HasPrefix(rawToken, "realm_tok_") {
+		if tokenSvc != nil {
+			tokenRecord, err := tokenSvc.Verify(ctx, rawToken)
+			if err == nil && tokenRecord != nil {
+				if tokenLimiter != nil {
+					if allowed, _, _ := tokenLimiter.Allow(tokenRecord.ID.String(), tokenRecord.RateLimitRPM); !allowed {
+						return ctx, status.Error(codes.ResourceExhausted, "Rate limit exceeded for API token")
+					}
+				}
+				ctx = context.WithValue(ctx, apiTokenKey, tokenRecord)
+			}
+		}
+		return ctx, nil
+	}
+
+	// PASETO user session token: must be an "auth" token whose server-side session is still live
+	if pasetoSvc != nil {
+		claims, err := pasetoSvc.VerifySession(ctx, rawToken, auth.PurposeAuth)
+		if err != nil {
+			if errors.Is(err, auth.ErrSessionUnavailable) {
+				return ctx, status.Error(codes.Unavailable, "Authentication service temporarily unavailable")
+			}
+			return ctx, nil
+		}
+		if uid, parseErr := uuid.Parse(claims.ID); parseErr == nil {
+			ctx = context.WithValue(ctx, userIDKey, uid)
+			ctx = context.WithValue(ctx, userEmailKey, claims.Email)
+			ctx = context.WithValue(ctx, usernameKey, claims.Username)
+			ctx = auth.WithSessionID(ctx, claims.Session())
+		}
+	}
+
+	return ctx, nil
+}
+
 // AuthUnaryInterceptor parses authorization credentials (PASETO or API Token) from gRPC metadata.
 func AuthUnaryInterceptor(pasetoSvc auth.PasetoService, tokenSvc service.TokenService, tokenLimiter *auth.TokenRateLimiter) grpc.UnaryServerInterceptor {
 	return func(
@@ -58,56 +121,35 @@ func AuthUnaryInterceptor(pasetoSvc auth.PasetoService, tokenSvc service.TokenSe
 		info *grpc.UnaryServerInfo,
 		handler grpc.UnaryHandler,
 	) (interface{}, error) {
-		md, ok := metadata.FromIncomingContext(ctx)
-		if !ok {
-			return handler(ctx, req)
+		authCtx, err := authenticate(ctx, pasetoSvc, tokenSvc, tokenLimiter)
+		if err != nil {
+			return nil, err
 		}
+		return handler(authCtx, req)
+	}
+}
 
-		var rawToken string
-		if vals := md.Get("authorization"); len(vals) > 0 {
-			authHeader := vals[0]
-			if strings.HasPrefix(authHeader, "Bearer ") {
-				rawToken = strings.TrimPrefix(authHeader, "Bearer ")
-			} else {
-				rawToken = authHeader
-			}
-		} else if vals := md.Get("x-api-token"); len(vals) > 0 {
-			rawToken = vals[0]
+type authenticatedStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s *authenticatedStream) Context() context.Context {
+	return s.ctx
+}
+
+// AuthStreamInterceptor applies the same credential parsing to streaming RPCs.
+func AuthStreamInterceptor(pasetoSvc auth.PasetoService, tokenSvc service.TokenService, tokenLimiter *auth.TokenRateLimiter) grpc.StreamServerInterceptor {
+	return func(
+		srv interface{},
+		ss grpc.ServerStream,
+		info *grpc.StreamServerInfo,
+		handler grpc.StreamHandler,
+	) error {
+		authCtx, err := authenticate(ss.Context(), pasetoSvc, tokenSvc, tokenLimiter)
+		if err != nil {
+			return err
 		}
-
-		rawToken = strings.TrimSpace(rawToken)
-		if rawToken == "" {
-			return handler(ctx, req)
-		}
-
-		// Check if it's an API token (starts with realm_tok_)
-		if strings.HasPrefix(rawToken, "realm_tok_") {
-			if tokenSvc != nil {
-				tokenRecord, err := tokenSvc.Verify(ctx, rawToken)
-				if err == nil && tokenRecord != nil {
-					if tokenLimiter != nil {
-						if allowed, _, _ := tokenLimiter.Allow(tokenRecord.ID.String(), tokenRecord.RateLimitRPM); !allowed {
-							return nil, status.Error(codes.ResourceExhausted, "Rate limit exceeded for API token")
-						}
-					}
-					ctx = context.WithValue(ctx, apiTokenKey, tokenRecord)
-				}
-			}
-			return handler(ctx, req)
-		}
-
-		// PASETO user authentication token
-		if pasetoSvc != nil {
-			claims, err := pasetoSvc.VerifyToken(rawToken)
-			if err == nil && claims != nil && claims.ID != "" && claims.Purpose == "auth" {
-				if uid, parseErr := uuid.Parse(claims.ID); parseErr == nil {
-					ctx = context.WithValue(ctx, userIDKey, uid)
-					ctx = context.WithValue(ctx, userEmailKey, claims.Email)
-					ctx = context.WithValue(ctx, usernameKey, claims.Username)
-				}
-			}
-		}
-
-		return handler(ctx, req)
+		return handler(srv, &authenticatedStream{ServerStream: ss, ctx: authCtx})
 	}
 }
