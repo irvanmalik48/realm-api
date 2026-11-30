@@ -147,6 +147,7 @@ func (s *StorageServer) GetFile(req *realmv1.GetFileRequest, stream realmv1.Stor
 	if req.GetFormat() == "webp" {
 		rec, streamReader, err := s.storageSvc.GetAsWebP(ctx, fileID)
 		if err == nil {
+			defer streamReader.Close()
 			record = rec
 			rdr = streamReader
 		}
