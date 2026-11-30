@@ -2,22 +2,26 @@ package repository
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
+	"github.com/irvanmalik48/realm-api/internal/auth"
 	"github.com/irvanmalik48/realm-api/internal/database"
 	"github.com/irvanmalik48/realm-api/internal/model"
+	"github.com/jackc/pgx/v5"
 )
 
 var (
-	ErrUserNotFound          = errors.New("user not found")
-	ErrUserAlreadyExists     = errors.New("user with this email or username already exists")
-	ErrOAuthAccountLinked    = errors.New("this social account is already linked to another user")
-	ErrCannotUnlinkLastAuth  = errors.New("cannot disconnect the only login method; set a password first")
+	ErrUserNotFound         = errors.New("user not found")
+	ErrUserAlreadyExists    = errors.New("user with this email or username already exists")
+	ErrOAuthAccountLinked   = errors.New("this social account is already linked to another user")
+	ErrCannotUnlinkLastAuth = errors.New("cannot disconnect the only login method; set a password first")
+	ErrSessionNotFound      = auth.ErrSessionNotFound
 )
 
 type UserRepository interface {
@@ -40,6 +44,19 @@ type UserRepository interface {
 	ListUsers(ctx context.Context, search, provider string, limit, offset int) ([]model.UserDTO, int, error)
 	UpdateUser(ctx context.Context, id uuid.UUID, input model.UpdateUserInput) (*model.User, error)
 	DeleteUser(ctx context.Context, id uuid.UUID) error
+
+	// Server-side login sessions (also satisfies auth.SessionStore)
+	CreateSession(ctx context.Context, sessionID string, userID uuid.UUID, expiresAt time.Time) error
+	GetSessionState(ctx context.Context, sessionID string) (*model.SessionState, error)
+	GetUserActive(ctx context.Context, userID uuid.UUID) (bool, error)
+	RevokeSession(ctx context.Context, sessionID string, userID uuid.UUID) error
+	RevokeUserSessions(ctx context.Context, userID uuid.UUID, exceptSessionID string) error
+}
+
+// HashRecoveryCode normalizes and hashes a 2FA recovery code for storage and comparison.
+func HashRecoveryCode(code string) string {
+	sum := sha256.Sum256([]byte(strings.ToUpper(strings.TrimSpace(code))))
+	return "sha256:" + hex.EncodeToString(sum[:])
 }
 
 type userRepository struct {
@@ -427,23 +444,43 @@ func (r *userRepository) UnlinkOAuthAccount(ctx context.Context, userID uuid.UUI
 	return nil
 }
 
+// ErrTwoFactorAlreadyEnabled is returned when a pending 2FA secret would overwrite an active one.
+var ErrTwoFactorAlreadyEnabled = errors.New("two-factor authentication is already enabled; disable it first")
+
 func (r *userRepository) Update2FASecret(ctx context.Context, userID uuid.UUID, secret string) error {
-	query := `UPDATE users SET two_factor_secret = $1, updated_at = NOW() WHERE id = $2`
-	_, err := r.db.Pool.Exec(ctx, query, secret, userID)
-	return err
+	// Never overwrite the secret of an account that already has 2FA active
+	query := `UPDATE users SET two_factor_secret = $1, updated_at = NOW() WHERE id = $2 AND two_factor_enabled = false`
+	res, err := r.db.Pool.Exec(ctx, query, secret, userID)
+	if err != nil {
+		return fmt.Errorf("failed to store 2fa secret: %w", err)
+	}
+	if res.RowsAffected() == 0 {
+		return ErrTwoFactorAlreadyEnabled
+	}
+	return nil
 }
 
 func (r *userRepository) Enable2FA(ctx context.Context, userID uuid.UUID, secret string, recoveryCodes []string) error {
+	hashed := make([]string, len(recoveryCodes))
+	for i, c := range recoveryCodes {
+		hashed[i] = HashRecoveryCode(c)
+	}
 	query := `
 		UPDATE users
 		SET two_factor_enabled = true,
 		    two_factor_secret = $1,
 		    two_factor_recovery_codes = $2,
 		    updated_at = NOW()
-		WHERE id = $3
+		WHERE id = $3 AND two_factor_enabled = false
 	`
-	_, err := r.db.Pool.Exec(ctx, query, secret, recoveryCodes, userID)
-	return err
+	res, err := r.db.Pool.Exec(ctx, query, secret, hashed, userID)
+	if err != nil {
+		return fmt.Errorf("failed to enable 2fa: %w", err)
+	}
+	if res.RowsAffected() == 0 {
+		return ErrTwoFactorAlreadyEnabled
+	}
+	return nil
 }
 
 func (r *userRepository) Disable2FA(ctx context.Context, userID uuid.UUID) error {
@@ -459,33 +496,97 @@ func (r *userRepository) Disable2FA(ctx context.Context, userID uuid.UUID) error
 	return err
 }
 
+// ConsumeRecoveryCode atomically removes a matching recovery code. Two concurrent requests with the
+// same code cannot both succeed because the UPDATE only matches while the code is still present.
+// Legacy plaintext codes are still honoured so existing users are not locked out.
 func (r *userRepository) ConsumeRecoveryCode(ctx context.Context, userID uuid.UUID, code string) (bool, error) {
 	normCode := strings.ToUpper(strings.TrimSpace(code))
-	user, err := r.GetByID(ctx, userID)
-	if err != nil {
-		return false, err
-	}
-
-	foundIndex := -1
-	for i, c := range user.TwoFactorRecoveryCodes {
-		if strings.ToUpper(strings.TrimSpace(c)) == normCode {
-			foundIndex = i
-			break
-		}
-	}
-
-	if foundIndex == -1 {
+	if normCode == "" {
 		return false, nil
 	}
 
-	user.TwoFactorRecoveryCodes = append(user.TwoFactorRecoveryCodes[:foundIndex], user.TwoFactorRecoveryCodes[foundIndex+1:]...)
-	query := `UPDATE users SET two_factor_recovery_codes = $1, updated_at = NOW() WHERE id = $2`
-	_, err = r.db.Pool.Exec(ctx, query, user.TwoFactorRecoveryCodes, userID)
-	if err != nil {
-		return false, err
+	for _, candidate := range []string{HashRecoveryCode(normCode), normCode} {
+		query := `
+			UPDATE users
+			SET two_factor_recovery_codes = array_remove(two_factor_recovery_codes, $1), updated_at = NOW()
+			WHERE id = $2 AND two_factor_enabled = true AND $1 = ANY(two_factor_recovery_codes)
+		`
+		res, err := r.db.Pool.Exec(ctx, query, candidate, userID)
+		if err != nil {
+			return false, fmt.Errorf("failed to consume recovery code: %w", err)
+		}
+		if res.RowsAffected() == 1 {
+			return true, nil
+		}
 	}
 
-	return true, nil
+	return false, nil
+}
+
+func (r *userRepository) CreateSession(ctx context.Context, sessionID string, userID uuid.UUID, expiresAt time.Time) error {
+	// Opportunistically prune long-expired sessions so the table stays small
+	_, _ = r.db.Pool.Exec(ctx, `DELETE FROM user_sessions WHERE expires_at < NOW() - INTERVAL '1 day'`)
+
+	_, err := r.db.Pool.Exec(ctx,
+		`INSERT INTO user_sessions (id, user_id, expires_at) VALUES ($1, $2, $3)`,
+		sessionID, userID, expiresAt,
+	)
+	if err != nil {
+		return fmt.Errorf("failed to create session: %w", err)
+	}
+	return nil
+}
+
+func (r *userRepository) GetSessionState(ctx context.Context, sessionID string) (*model.SessionState, error) {
+	query := `
+		SELECT s.user_id, s.expires_at, s.revoked_at IS NOT NULL, u.is_active
+		FROM user_sessions s
+		JOIN users u ON u.id = s.user_id
+		WHERE s.id = $1
+	`
+	var st model.SessionState
+	err := r.db.Pool.QueryRow(ctx, query, sessionID).Scan(&st.UserID, &st.ExpiresAt, &st.Revoked, &st.UserActive)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrSessionNotFound
+		}
+		return nil, fmt.Errorf("failed to query session: %w", err)
+	}
+	return &st, nil
+}
+
+func (r *userRepository) GetUserActive(ctx context.Context, userID uuid.UUID) (bool, error) {
+	var active bool
+	err := r.db.Pool.QueryRow(ctx, `SELECT is_active FROM users WHERE id = $1`, userID).Scan(&active)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, ErrSessionNotFound
+		}
+		return false, fmt.Errorf("failed to query user status: %w", err)
+	}
+	return active, nil
+}
+
+func (r *userRepository) RevokeSession(ctx context.Context, sessionID string, userID uuid.UUID) error {
+	_, err := r.db.Pool.Exec(ctx,
+		`UPDATE user_sessions SET revoked_at = NOW() WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL`,
+		sessionID, userID,
+	)
+	if err != nil {
+		return fmt.Errorf("failed to revoke session: %w", err)
+	}
+	return nil
+}
+
+func (r *userRepository) RevokeUserSessions(ctx context.Context, userID uuid.UUID, exceptSessionID string) error {
+	_, err := r.db.Pool.Exec(ctx,
+		`UPDATE user_sessions SET revoked_at = NOW() WHERE user_id = $1 AND id <> $2 AND revoked_at IS NULL`,
+		userID, exceptSessionID,
+	)
+	if err != nil {
+		return fmt.Errorf("failed to revoke user sessions: %w", err)
+	}
+	return nil
 }
 
 func (r *userRepository) ListUsers(ctx context.Context, search, provider string, limit, offset int) ([]model.UserDTO, int, error) {
@@ -689,5 +790,3 @@ func (r *userRepository) UpdateUser(ctx context.Context, id uuid.UUID, input mod
 
 	return r.GetByID(ctx, id)
 }
-
-
