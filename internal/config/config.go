@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/hex"
 	"fmt"
 	"os"
 	"strconv"
@@ -94,6 +95,11 @@ func Load() *Config {
 	if env == "production" {
 		if pasetoKey == "" || pasetoKey == DefaultDevPASETOKey {
 			panic("FATAL: PASETO_SYMMETRIC_KEY must be explicitly set to a secure 32-byte hex secret in production environment")
+		}
+		// Reject anything but 64 hex chars; the dev fallbacks (raw bytes or SHA-256 of a passphrase)
+		// silently accept weak, low-entropy secrets.
+		if decoded, err := hex.DecodeString(pasetoKey); err != nil || len(decoded) != 32 {
+			panic("FATAL: PASETO_SYMMETRIC_KEY must be exactly 64 hex characters (32 random bytes) in production environment")
 		}
 	} else if pasetoKey == "" {
 		pasetoKey = DefaultDevPASETOKey
