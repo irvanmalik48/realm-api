@@ -166,18 +166,20 @@ func (s *tokenService) Verify(ctx context.Context, rawToken string) (*model.APIT
 		return nil, ErrTokenExpired
 	}
 
-	// Update cache
+	// Asynchronously update last used timestamp with 5-minute debounce to prevent database write saturation.
+	// The record is mutated before it is published to the shared cache, so concurrent readers never
+	// observe a write to an object they already hold.
+	now := time.Now().UTC()
+	needsTouch := token.LastUsedAt == nil || now.Sub(*token.LastUsedAt) > 5*time.Minute
+	if needsTouch {
+		token.LastUsedAt = &now
+	}
+
 	if s.cache != nil {
 		s.cache.Set(tokenHash, token)
 	}
 
-	// Asynchronously update last used timestamp with 5-minute debounce to prevent database write saturation
-	now := time.Now().UTC()
-	if token.LastUsedAt == nil || now.Sub(*token.LastUsedAt) > 5*time.Minute {
-		token.LastUsedAt = &now
-		if s.cache != nil {
-			s.cache.Set(tokenHash, token)
-		}
+	if needsTouch {
 		if s.repo != nil {
 			go func(bgCtx context.Context, id uuid.UUID) {
 				updateCtx, cancel := context.WithTimeout(bgCtx, 5*time.Second)
