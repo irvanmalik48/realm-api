@@ -21,7 +21,6 @@ import (
 	"github.com/irvanmalik48/realm-api/internal/service"
 	"github.com/irvanmalik48/realm-api/internal/storage"
 	"github.com/irvanmalik48/realm-api/internal/telemetry"
-	"golang.org/x/sys/unix"
 )
 
 func main() {
@@ -105,6 +104,16 @@ func run() error {
 	tokenCache := auth.NewTokenCache(5 * time.Minute)
 	tokenLimiter := auth.NewTokenRateLimiter()
 
+	// One PASETO service (and session cache) shared by REST and gRPC, so a logout on one
+	// transport is immediately honoured by the other
+	pasetoSvc, err := auth.NewPasetoService(cfg.PASETOSymmetricKey)
+	if err != nil {
+		return fmt.Errorf("failed to initialize PASETO service: %w", err)
+	}
+	if db != nil && db.Pool != nil {
+		pasetoSvc.SetSessionStore(repository.NewUserRepository(db))
+	}
+
 	// Apply Linux Landlock filesystem containment sandbox (local storage only)
 	if cfg.StorageBackend != "s3" {
 		_ = security.ApplyLandlockSandbox(cfg.StorageDir)
@@ -137,20 +146,12 @@ func run() error {
 		TokenLimiter:  tokenLimiter,
 		StorageEngine: storageEngine,
 		Queue:         jobQueue,
+		Paseto:        pasetoSvc,
 	})
 	grpcAddr := ":" + cfg.GRPCPort
 
 	listenConfig := &net.ListenConfig{
-		Control: func(network, address string, c syscall.RawConn) error {
-			var opErr error
-			err := c.Control(func(fd uintptr) {
-				opErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_REUSEPORT, 1)
-			})
-			if err != nil {
-				return err
-			}
-			return opErr
-		},
+		Control: reusePortControl,
 	}
 
 	grpcListener, err := listenConfig.Listen(ctx, "tcp", grpcAddr)
@@ -171,6 +172,7 @@ func run() error {
 		TokenLimiter:  tokenLimiter,
 		StorageEngine: storageEngine,
 		Queue:         jobQueue,
+		Paseto:        pasetoSvc,
 	})
 	httpAddr := ":" + cfg.Port
 
@@ -211,4 +213,3 @@ func run() error {
 	slog.Info("Servers stopped cleanly")
 	return nil
 }
-
