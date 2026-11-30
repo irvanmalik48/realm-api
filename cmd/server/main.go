@@ -14,6 +14,7 @@ import (
 	"github.com/irvanmalik48/realm-api/internal/config"
 	"github.com/irvanmalik48/realm-api/internal/database"
 	internalGRPC "github.com/irvanmalik48/realm-api/internal/grpc"
+	"github.com/irvanmalik48/realm-api/internal/handler"
 	"github.com/irvanmalik48/realm-api/internal/queue"
 	"github.com/irvanmalik48/realm-api/internal/repository"
 	"github.com/irvanmalik48/realm-api/internal/router"
@@ -192,12 +193,26 @@ func run() error {
 			}
 			stopCancel()
 		}
-		grpcServer.GracefulStop()
-		if err := app.Shutdown(); err != nil {
+		// Long-lived streams (telemetry, logs) would otherwise hold graceful shutdown open forever.
+		handler.CloseStreams()
+		grpcStopped := make(chan struct{})
+		go func() {
+			grpcServer.GracefulStop()
+			close(grpcStopped)
+		}()
+		select {
+		case <-grpcStopped:
+		case <-time.After(10 * time.Second):
+			slog.Warn("gRPC graceful stop timed out, forcing stop")
+			grpcServer.Stop()
+		}
+		if err := app.ShutdownWithTimeout(10 * time.Second); err != nil {
 			slog.Error("HTTP server shutdown error", "error", err)
 		}
 		tokenCache.Close()
 		tokenLimiter.Close()
+		// Flush and stop the DB log worker before the pool it writes to is closed.
+		telemetry.CloseDBLogSink(3 * time.Second)
 		if db != nil {
 			db.Close()
 		}
