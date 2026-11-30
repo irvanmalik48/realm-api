@@ -207,7 +207,7 @@ func (s *StorageServer) ListFiles(ctx context.Context, req *realmv1.ListFilesReq
 
 	dtos, total, err := s.storageSvc.List(ctx, limit, offset, search, backend)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "Failed to list files: %v", err)
+		return nil, internalStatus("Failed to list files", err)
 	}
 
 	protoFiles := make([]*realmv1.FileMetadata, len(dtos))
@@ -228,7 +228,7 @@ func (s *StorageServer) GetStorageStats(ctx context.Context, req *realmv1.Storag
 
 	stats, err := s.storageSvc.GetStorageStats(ctx)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "Failed to get storage stats: %v", err)
+		return nil, internalStatus("Failed to get storage stats", err)
 	}
 
 	return &realmv1.StorageStatsResponse{
@@ -258,7 +258,7 @@ func (s *StorageServer) GeneratePresignedUrl(ctx context.Context, req *realmv1.G
 
 	url, expiresAt, err := s.storageSvc.GeneratePresignedURL(ctx, fileID, time.Duration(expirySec)*time.Second)
 	if err != nil {
-		return nil, status.Errorf(codes.FailedPrecondition, "Failed to generate presigned URL: %v", err)
+		return nil, internalStatus("Failed to generate presigned URL", err)
 	}
 
 	return &realmv1.GeneratePresignedUrlResponse{
