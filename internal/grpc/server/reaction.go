@@ -6,6 +6,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/irvanmalik48/realm-api/internal/grpc/interceptors"
+	"github.com/irvanmalik48/realm-api/internal/repository"
 	"github.com/irvanmalik48/realm-api/internal/service"
 	realmv1 "github.com/irvanmalik48/realm-api/pkg/pb/realm/v1"
 	"google.golang.org/grpc/codes"
@@ -15,10 +16,11 @@ import (
 type ReactionServer struct {
 	realmv1.UnimplementedReactionServiceServer
 	reactionSvc service.ReactionService
+	adminRepo   repository.AdminRepository
 }
 
-func NewReactionServer(reactionSvc service.ReactionService) *ReactionServer {
-	return &ReactionServer{reactionSvc: reactionSvc}
+func NewReactionServer(reactionSvc service.ReactionService, adminRepo repository.AdminRepository) *ReactionServer {
+	return &ReactionServer{reactionSvc: reactionSvc, adminRepo: adminRepo}
 }
 
 func (s *ReactionServer) GetReactions(ctx context.Context, req *realmv1.GetReactionsRequest) (*realmv1.ReactionsResponse, error) {
@@ -103,9 +105,12 @@ func (s *ReactionServer) ToggleReaction(ctx context.Context, req *realmv1.Toggle
 }
 
 func (s *ReactionServer) GetReactionsSummary(ctx context.Context, req *realmv1.GetReactionsSummaryRequest) (*realmv1.GetReactionsSummaryResponse, error) {
+	if err := Authorize(ctx, s.adminRepo, "reactions:manage", "analytics:read"); err != nil {
+		return nil, err
+	}
 	summaries, err := s.reactionSvc.GetSummaries(ctx, int(req.GetLimit()), int(req.GetOffset()), req.GetSearch())
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "Failed to get reactions summary: %v", err)
+		return nil, internalStatus("Failed to get reactions summary", err)
 	}
 
 	pbSummaries := make([]*realmv1.ReactionSummary, 0, len(summaries))
@@ -127,6 +132,9 @@ func (s *ReactionServer) GetReactionsSummary(ctx context.Context, req *realmv1.G
 }
 
 func (s *ReactionServer) DeleteReaction(ctx context.Context, req *realmv1.DeleteReactionRequest) (*realmv1.DeleteReactionResponse, error) {
+	if err := Authorize(ctx, s.adminRepo, "reactions:manage"); err != nil {
+		return nil, err
+	}
 	slug := req.GetSlug()
 	if slug == "" {
 		return nil, status.Error(codes.InvalidArgument, "Slug is required")
@@ -142,7 +150,7 @@ func (s *ReactionServer) DeleteReaction(ctx context.Context, req *realmv1.Delete
 	}
 
 	if err := s.reactionSvc.DeleteReaction(ctx, slug, userIDPtr); err != nil {
-		return nil, status.Errorf(codes.Internal, "Failed to delete reaction: %v", err)
+		return nil, internalStatus("Failed to delete reaction", err)
 	}
 
 	return &realmv1.DeleteReactionResponse{
@@ -150,4 +158,3 @@ func (s *ReactionServer) DeleteReaction(ctx context.Context, req *realmv1.Delete
 		Message: "Reaction deleted successfully",
 	}, nil
 }
-
