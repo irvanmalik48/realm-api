@@ -36,9 +36,49 @@ type LastFMService interface {
 	GetUserInfo(ctx context.Context, username string) (*model.LastFMUserResponseBody, error)
 }
 
+const (
+	// lastFMMaxCacheEntries caps memory used by caller-supplied usernames.
+	lastFMMaxCacheEntries = 1024
+	// lastFMStaleRetention is how long an expired entry is kept as a fallback
+	// for upstream outages before it is evicted.
+	lastFMStaleRetention = 1 * time.Hour
+	// lastFMMaxErrorBody bounds how much of an upstream error body is read.
+	lastFMMaxErrorBody = 4 * 1024
+)
+
 type lastFMCacheItem struct {
 	data      interface{}
 	expiresAt time.Time
+}
+
+// storeCache inserts an entry, evicting long-stale entries and enforcing the size cap.
+func (s *lastFMService) storeCache(key string, data interface{}, ttl time.Duration) {
+	now := time.Now()
+
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+
+	if _, exists := s.cache[key]; !exists && len(s.cache) >= lastFMMaxCacheEntries {
+		cutoff := now.Add(-lastFMStaleRetention)
+		for k, v := range s.cache {
+			if v.expiresAt.Before(cutoff) {
+				delete(s.cache, k)
+			}
+		}
+		// Still full: drop the entry closest to (or furthest past) expiry.
+		if len(s.cache) >= lastFMMaxCacheEntries {
+			var oldestKey string
+			var oldest time.Time
+			for k, v := range s.cache {
+				if oldestKey == "" || v.expiresAt.Before(oldest) {
+					oldestKey, oldest = k, v.expiresAt
+				}
+			}
+			delete(s.cache, oldestKey)
+		}
+	}
+
+	s.cache[key] = lastFMCacheItem{data: data, expiresAt: now.Add(ttl)}
 }
 
 type lastFMService struct {
@@ -115,7 +155,7 @@ func (s *lastFMService) GetRecentTracks(ctx context.Context, username string, li
 		defer resp.Body.Close()
 
 		if resp.StatusCode != http.StatusOK {
-			bodyBytes, _ := io.ReadAll(resp.Body)
+			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, lastFMMaxErrorBody))
 			return nil, &UpstreamError{
 				StatusCode: resp.StatusCode,
 				Message:    string(bodyBytes),
@@ -142,12 +182,7 @@ func (s *lastFMService) GetRecentTracks(ctx context.Context, username string, li
 	}
 
 	result := body.(*model.LastFMTrackResponseBody)
-	s.cacheMu.Lock()
-	s.cache[cacheKey] = lastFMCacheItem{
-		data:      result,
-		expiresAt: time.Now().Add(30 * time.Second),
-	}
-	s.cacheMu.Unlock()
+	s.storeCache(cacheKey, result, 30*time.Second)
 
 	return result, nil
 }
@@ -192,7 +227,7 @@ func (s *lastFMService) GetUserInfo(ctx context.Context, username string) (*mode
 		defer resp.Body.Close()
 
 		if resp.StatusCode != http.StatusOK {
-			bodyBytes, _ := io.ReadAll(resp.Body)
+			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, lastFMMaxErrorBody))
 			return nil, &UpstreamError{
 				StatusCode: resp.StatusCode,
 				Message:    string(bodyBytes),
@@ -218,12 +253,7 @@ func (s *lastFMService) GetUserInfo(ctx context.Context, username string) (*mode
 	}
 
 	result := body.(*model.LastFMUserResponseBody)
-	s.cacheMu.Lock()
-	s.cache[cacheKey] = lastFMCacheItem{
-		data:      result,
-		expiresAt: time.Now().Add(10 * time.Minute),
-	}
-	s.cacheMu.Unlock()
+	s.storeCache(cacheKey, result, 10*time.Minute)
 
 	return result, nil
 }
