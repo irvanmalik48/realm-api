@@ -52,14 +52,28 @@ func TestHealthHandler(t *testing.T) {
 		t.Fatalf("expected status 200 OK for /v1/health, got %d", respV1.StatusCode)
 	}
 
-	// Test GET /telemetry
+	// Detailed telemetry endpoints require an admin session or API token with system:telemetry
+	for _, path := range []string{"/telemetry", "/v1/telemetry", "/health/stream", "/v1/telemetry/stream"} {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		rs, err := app.Test(r, -1)
+		if err != nil {
+			t.Fatalf("%s request error: %v", path, err)
+		}
+		if rs.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("expected 401 for unauthenticated %s, got %d", path, rs.StatusCode)
+		}
+	}
+
+	// Handler output itself (behind the auth middleware)
+	telApp := fiber.New()
+	telApp.Get("/telemetry", handler.NewHealthHandler(nil).Telemetry)
 	reqTel := httptest.NewRequest(http.MethodGet, "/telemetry", nil)
-	respTel, err := app.Test(reqTel, -1)
+	respTel, err := telApp.Test(reqTel, -1)
 	if err != nil {
 		t.Fatalf("telemetry request error: %v", err)
 	}
 	if respTel.StatusCode != http.StatusOK {
-		t.Fatalf("expected status 200 OK for /telemetry, got %d", respTel.StatusCode)
+		t.Fatalf("expected status 200 OK for /telemetry handler, got %d", respTel.StatusCode)
 	}
 
 	bodyTel, _ := io.ReadAll(respTel.Body)
@@ -72,16 +86,6 @@ func TestHealthHandler(t *testing.T) {
 	}
 	if telResp.CPU.CoreCount <= 0 {
 		t.Errorf("expected positive core count in telemetry, got %d", telResp.CPU.CoreCount)
-	}
-
-	// Test GET /v1/telemetry
-	reqV1Tel := httptest.NewRequest(http.MethodGet, "/v1/telemetry", nil)
-	respV1Tel, err := app.Test(reqV1Tel, -1)
-	if err != nil {
-		t.Fatalf("v1 telemetry request error: %v", err)
-	}
-	if respV1Tel.StatusCode != http.StatusOK {
-		t.Fatalf("expected status 200 OK for /v1/telemetry, got %d", respV1Tel.StatusCode)
 	}
 
 	// Test GET /health/stream SSE setup
