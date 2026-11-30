@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/irvanmalik48/realm-api/internal/database"
+	"github.com/irvanmalik48/realm-api/internal/repository"
 	"github.com/irvanmalik48/realm-api/internal/telemetry"
 	realmv1 "github.com/irvanmalik48/realm-api/pkg/pb/realm/v1"
 	"google.golang.org/grpc"
@@ -15,11 +16,12 @@ var startTime = time.Now()
 
 type HealthServer struct {
 	realmv1.UnimplementedHealthServiceServer
-	db *database.DB
+	db        *database.DB
+	adminRepo repository.AdminRepository
 }
 
-func NewHealthServer(db *database.DB) *HealthServer {
-	return &HealthServer{db: db}
+func NewHealthServer(db *database.DB, adminRepo repository.AdminRepository) *HealthServer {
+	return &HealthServer{db: db, adminRepo: adminRepo}
 }
 
 func (s *HealthServer) GetHealth(ctx context.Context, req *realmv1.HealthRequest) (*realmv1.HealthResponse, error) {
@@ -50,6 +52,9 @@ func (s *HealthServer) GetHealth(ctx context.Context, req *realmv1.HealthRequest
 }
 
 func (s *HealthServer) GetDetailedTelemetry(ctx context.Context, req *realmv1.HealthRequest) (*realmv1.DetailedTelemetryResponse, error) {
+	if err := Authorize(ctx, s.adminRepo, "system:telemetry"); err != nil {
+		return nil, err
+	}
 	healthResp, err := s.GetHealth(ctx, req)
 	if err != nil {
 		return nil, err
