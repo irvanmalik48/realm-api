@@ -4,6 +4,7 @@ import (
 	"hash/fnv"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -16,7 +17,7 @@ const (
 )
 
 type limiterEntry struct {
-	lastSeen time.Time
+	lastSeen atomic.Int64 // unix nanoseconds; written under a read lock, so it must be atomic
 	limiter  *rate.Limiter
 	limitRPM int
 }
@@ -67,7 +68,7 @@ func (l *TokenRateLimiter) Allow(id string, limitRPM int) (allowed bool, remaini
 	if exists && entry.limitRPM == limitRPM {
 		tokens := int(math.Floor(entry.limiter.Tokens()))
 		allowed = entry.limiter.Allow()
-		entry.lastSeen = now
+		entry.lastSeen.Store(now.UnixNano())
 		shard.mu.RUnlock()
 
 		if allowed {
@@ -91,7 +92,7 @@ func (l *TokenRateLimiter) Allow(id string, limitRPM int) (allowed bool, remaini
 		if len(shard.entries) >= maxKeysPerShard {
 			threshold := now.Add(-idleEvictTimeout)
 			for k, v := range shard.entries {
-				if v.lastSeen.Before(threshold) {
+				if v.lastSeen.Load() < threshold.UnixNano() {
 					delete(shard.entries, k)
 				}
 			}
@@ -108,12 +109,11 @@ func (l *TokenRateLimiter) Allow(id string, limitRPM int) (allowed bool, remaini
 		entry = &limiterEntry{
 			limiter:  rate.NewLimiter(limitPerSec, limitRPM),
 			limitRPM: limitRPM,
-			lastSeen: now,
 		}
 		shard.entries[id] = entry
 	}
 
-	entry.lastSeen = now
+	entry.lastSeen.Store(now.UnixNano())
 	tokens := int(math.Floor(entry.limiter.Tokens()))
 	allowed = entry.limiter.Allow()
 
@@ -157,7 +157,7 @@ func (l *TokenRateLimiter) cleanup() {
 	for _, shard := range l.shards {
 		shard.mu.Lock()
 		for id, entry := range shard.entries {
-			if entry.lastSeen.Before(threshold) {
+			if entry.lastSeen.Load() < threshold.UnixNano() {
 				delete(shard.entries, id)
 			}
 		}
