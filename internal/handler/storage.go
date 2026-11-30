@@ -119,7 +119,7 @@ func (h *StorageHandler) GetFile(c *fiber.Ctx) error {
 		(formatParam == "" && strings.Contains(acceptHeader, "image/webp") && !strings.Contains(acceptHeader, "image/*") && !strings.Contains(acceptHeader, "*/*"))
 
 	var record *model.FileRecord
-	var stream io.Reader
+	var stream io.ReadCloser
 
 	if requestWebP {
 		rec, rdr, err := h.service.GetAsWebP(c.Context(), fileID)
@@ -154,6 +154,8 @@ func (h *StorageHandler) GetFile(c *fiber.Ctx) error {
 	}
 
 	if match := c.Get("If-None-Match"); match != "" && (match == etag || match == "*") {
+		// The stream is never handed to fasthttp on this path, so close it here.
+		_ = stream.Close()
 		return c.SendStatus(http.StatusNotModified)
 	}
 
