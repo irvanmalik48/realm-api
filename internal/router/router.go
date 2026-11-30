@@ -1,6 +1,7 @@
 package router
 
 import (
+	"log"
 	"net/http"
 	"time"
 
@@ -26,6 +27,7 @@ type ServerDeps struct {
 	TokenCache    *auth.TokenCache
 	TokenLimiter  *auth.TokenRateLimiter
 	StorageEngine storage.Engine
+	Paseto        auth.PasetoService
 	Queue         queue.Queue
 }
 
@@ -44,6 +46,10 @@ func New(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *fiber.App {
 			var e *fiber.Error
 			if errorsAs(err, &e) {
 				code = e.Code
+			}
+			if code >= fiber.StatusInternalServerError {
+				log.Printf("[HTTP] %s %s: %v", c.Method(), c.Path(), err)
+				return handler.ErrorResponse(c, "An internal server error occurred", code)
 			}
 			return handler.ErrorResponse(c, err.Error(), code)
 		},
@@ -96,11 +102,13 @@ func New(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *fiber.App {
 	var storageEngine storage.Engine
 	var tokenCache *auth.TokenCache
 	var tokenLimiter *auth.TokenRateLimiter
+	var pasetoSvc auth.PasetoService
 
 	if len(deps) > 0 && deps[0] != nil {
 		storageEngine = deps[0].StorageEngine
 		tokenCache = deps[0].TokenCache
 		tokenLimiter = deps[0].TokenLimiter
+		pasetoSvc = deps[0].Paseto
 	}
 
 	if storageEngine == nil {
@@ -127,9 +135,15 @@ func New(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *fiber.App {
 		})
 	}
 
-	pasetoSvc, err := auth.NewPasetoService(cfg.PASETOSymmetricKey)
-	if err != nil {
-		panic(err)
+	if pasetoSvc == nil {
+		var err error
+		pasetoSvc, err = auth.NewPasetoService(cfg.PASETOSymmetricKey)
+		if err != nil {
+			panic(err)
+		}
+		if userRepo != nil {
+			pasetoSvc.SetSessionStore(userRepo)
+		}
 	}
 
 	lastFMSvc := service.NewLastFMService(cfg.LastFMAPIKey, cfg.LastFMAPISecret)
@@ -150,6 +164,9 @@ func New(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *fiber.App {
 	contactHdlr := handler.NewContactHandler(cfg, contactSvc)
 	storageHdlr := handler.NewStorageHandler(cfg, storageSvc)
 	authHdlr := handler.NewAuthHandler(cfg, authSvc, oauthSvc, pasetoSvc)
+	if adminRepo != nil {
+		authHdlr.SetAdminRepo(adminRepo)
+	}
 	reactionHdlr := handler.NewReactionHandler(cfg, reactionSvc)
 	commentHdlr := handler.NewCommentHandler(cfg, commentSvc)
 	postRepo := repository.NewPostRepository(db)
@@ -164,13 +181,20 @@ func New(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *fiber.App {
 	analyticsSvc := service.NewAnalyticsService(analyticsRepo)
 	analyticsHdlr := handler.NewAnalyticsHandler(cfg, analyticsSvc)
 	userHdlr := handler.NewUserHandler(cfg, userRepo)
+	if adminRepo != nil {
+		userHdlr.SetAdminRepo(adminRepo)
+	}
+	userHdlr.SetSessionRevoker(authSvc)
+
+	// Detailed runtime telemetry exposes internals; only admins with telemetry access may read it
+	requireTelemetry := middleware.RequireTokenOrUserAuth(tokenSvc, pasetoSvc, adminRepo, tokenLimiter, "system:telemetry")
 
 	// Root, Health, and Telemetry routes
 	app.Get("/", rootHdlr.Handle)
 	app.Get("/health", healthHdlr.Handle)
-	app.Get("/telemetry", healthHdlr.Telemetry)
-	app.Get("/health/stream", healthHdlr.Stream)
-	app.Get("/telemetry/stream", healthHdlr.Stream)
+	app.Get("/telemetry", requireTelemetry, healthHdlr.Telemetry)
+	app.Get("/health/stream", requireTelemetry, healthHdlr.Stream)
+	app.Get("/telemetry/stream", requireTelemetry, healthHdlr.Stream)
 
 	// OpenAPI Specification and Interactive Docs
 	app.Get("/openapi.yaml", openapi.ServeYAML)
@@ -180,9 +204,9 @@ func New(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *fiber.App {
 	// v1 routes (/v1/health, /v1/telemetry, /v1/lastfm/track, /v1/lastfm/user, /v1/contact, /v1/storage, /v1/auth, /v1/posts)
 	v1 := app.Group("/v1")
 	v1.Get("/health", healthHdlr.Handle)
-	v1.Get("/telemetry", healthHdlr.Telemetry)
-	v1.Get("/health/stream", healthHdlr.Stream)
-	v1.Get("/telemetry/stream", healthHdlr.Stream)
+	v1.Get("/telemetry", requireTelemetry, healthHdlr.Telemetry)
+	v1.Get("/health/stream", requireTelemetry, healthHdlr.Stream)
+	v1.Get("/telemetry/stream", requireTelemetry, healthHdlr.Stream)
 	v1.Get("/openapi.yaml", openapi.ServeYAML)
 	v1.Get("/openapi.json", openapi.ServeJSON)
 	v1.Get("/docs", openapi.ServeDocs)
@@ -230,6 +254,11 @@ func New(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *fiber.App {
 	authGroup.Post("/register", authLimiter, authHdlr.Register)
 	authGroup.Post("/login", authLimiter, authHdlr.Login)
 	authGroup.Post("/2fa/verify", authLimiter, authHdlr.Verify2FA)
+	authGroup.Post("/oauth/exchange", authLimiter, authHdlr.ExchangeOAuthCode)
+	authGroup.Post("/logout", middleware.RequireUserAuth(pasetoSvc), authHdlr.Logout)
+	authGroup.Post("/logout-others", middleware.RequireUserAuth(pasetoSvc), authHdlr.LogoutOthers)
+	authGroup.Post("/oauth/link-ticket", middleware.RequireUserAuth(pasetoSvc), authHdlr.OAuthLinkTicket)
+	authGroup.Post("/upload-token", middleware.RequireUserAuth(pasetoSvc), authHdlr.UploadToken)
 	authGroup.Post("/2fa/setup", middleware.RequireUserAuth(pasetoSvc), authHdlr.Setup2FA)
 	authGroup.Post("/2fa/enable", middleware.RequireUserAuth(pasetoSvc), authHdlr.Enable2FA)
 	authGroup.Post("/2fa/disable", middleware.RequireUserAuth(pasetoSvc), authHdlr.Disable2FA)
@@ -262,7 +291,7 @@ func New(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *fiber.App {
 	// Analytics / Page Views endpoints
 	analyticsGroup := v1.Group("/analytics")
 	analyticsGroup.Post("/events", analyticsHdlr.TrackEvent)
-	analyticsGroup.Get("/stats", analyticsHdlr.GetStats)
+	analyticsGroup.Get("/stats", middleware.RequireTokenOrUserAuth(tokenSvc, pasetoSvc, adminRepo, tokenLimiter, "analytics:read"), analyticsHdlr.GetStats)
 
 	// Post Reaction endpoints
 	reactionsGroup := v1.Group("/posts/:slug/reactions")
@@ -295,7 +324,7 @@ func New(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *fiber.App {
 	storageGroup := v1.Group("/storage")
 	storageGroup.Post("/image-metadata", middleware.OptionalToken(tokenSvc, tokenLimiter), storageHdlr.GetImageMetadata)
 	storageGroup.Get("/image-metadata", middleware.OptionalToken(tokenSvc, tokenLimiter), storageHdlr.GetImageMetadata)
-	storageGroup.Post("/upload", middleware.RequireTokenOrUserAuth(tokenSvc, pasetoSvc, adminRepo, tokenLimiter, "storage:write"), storageHdlr.Upload)
+	storageGroup.Post("/upload", middleware.RequireTokenOrUploadAuth(tokenSvc, pasetoSvc, adminRepo, tokenLimiter, "storage:write"), storageHdlr.Upload)
 	storageGroup.Get("/:id", middleware.OptionalToken(tokenSvc, tokenLimiter), storageHdlr.GetFile)
 	storageGroup.Get("/:id/info", middleware.OptionalToken(tokenSvc, tokenLimiter), storageHdlr.GetFileInfo)
 	storageGroup.Delete("/:id", middleware.RequireTokenOrUserAuth(tokenSvc, pasetoSvc, adminRepo, tokenLimiter, "storage:write"), storageHdlr.DeleteFile)
