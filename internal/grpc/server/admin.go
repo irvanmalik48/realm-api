@@ -54,7 +54,7 @@ func (s *AdminServer) ListAdmins(ctx context.Context, req *realmv1.ListAdminsReq
 
 	admins, err := s.adminRepo.ListAdmins(ctx)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "Failed to list admins: %v", err)
+		return nil, internalStatus("Failed to list admins", err)
 	}
 
 	protoAdmins := make([]*realmv1.AdminUser, len(admins))
@@ -81,9 +81,13 @@ func (s *AdminServer) AddAdmin(ctx context.Context, req *realmv1.AddAdminRequest
 		callerID = &uid
 	}
 
+	if err := ensureDelegable(ctx, s.adminRepo, req.GetPermissions()); err != nil {
+		return nil, err
+	}
+
 	admin, err := s.adminRepo.AddAdmin(ctx, req.GetEmail(), req.GetPermissions(), callerID)
 	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "Failed to add admin: %v", err)
+		return nil, internalStatus("Failed to add admin", err)
 	}
 
 	return mapAdminUserToProto(admin), nil
@@ -99,9 +103,16 @@ func (s *AdminServer) UpdateAdminPermissions(ctx context.Context, req *realmv1.U
 		return nil, status.Error(codes.InvalidArgument, "Invalid admin UUID")
 	}
 
+	if err := s.ensureCanManage(ctx, adminID); err != nil {
+		return nil, err
+	}
+	if err := ensureDelegable(ctx, s.adminRepo, req.GetPermissions()); err != nil {
+		return nil, err
+	}
+
 	admin, err := s.adminRepo.UpdatePermissions(ctx, adminID, req.GetPermissions())
 	if err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "Failed to update permissions: %v", err)
+		return nil, internalStatus("Failed to update permissions", err)
 	}
 
 	return mapAdminUserToProto(admin), nil
@@ -117,12 +128,28 @@ func (s *AdminServer) RemoveAdmin(ctx context.Context, req *realmv1.RemoveAdminR
 		return nil, status.Error(codes.InvalidArgument, "Invalid admin UUID")
 	}
 
+	if err := s.ensureCanManage(ctx, adminID); err != nil {
+		return nil, err
+	}
+
 	if err := s.adminRepo.RemoveAdmin(ctx, adminID); err != nil {
-		return nil, status.Errorf(codes.InvalidArgument, "Failed to remove admin: %v", err)
+		return nil, internalStatus("Failed to remove admin", err)
 	}
 
 	return &realmv1.AdminOperationResponse{
 		Status:  "success",
 		Message: "Admin removed successfully",
 	}, nil
+}
+
+// ensureCanManage blocks changes to an admin whose current permissions exceed the caller's own.
+func (s *AdminServer) ensureCanManage(ctx context.Context, adminID uuid.UUID) error {
+	target, err := s.adminRepo.GetByID(ctx, adminID)
+	if err != nil || target == nil {
+		return status.Error(codes.NotFound, "Admin not found")
+	}
+	if target.IsSuperadmin {
+		return status.Error(codes.PermissionDenied, "Superadmin accounts cannot be modified")
+	}
+	return ensureDelegable(ctx, s.adminRepo, target.Permissions)
 }
