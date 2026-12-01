@@ -17,8 +17,8 @@ const (
 )
 
 type limiterEntry struct {
-	lastSeen atomic.Int64 // unix nanoseconds; written under a read lock, so it must be atomic
 	limiter  *rate.Limiter
+	lastSeen atomic.Int64 // unix nanoseconds; written under a read lock, so it must be atomic
 	limitRPM int
 }
 
