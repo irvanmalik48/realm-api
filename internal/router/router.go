@@ -1,6 +1,8 @@
 package router
 
 import (
+	"context"
+	"errors"
 	"log"
 	"net/http"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/gofiber/fiber/v2/middleware/limiter"
 	"github.com/gofiber/fiber/v2/middleware/logger"
 	"github.com/gofiber/fiber/v2/middleware/recover"
+	"github.com/google/uuid"
 	"github.com/irvanmalik48/realm-api/internal/auth"
 	"github.com/irvanmalik48/realm-api/internal/config"
 	"github.com/irvanmalik48/realm-api/internal/database"
@@ -199,6 +202,28 @@ func New(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *fiber.App {
 		app.All("/oauth2/*", oidcHandler)
 		app.All("/oidc/*", oidcHandler)
 		app.All("/v1/oidc/*", oidcHandler)
+
+		// Permission admin API for realm-portal, authenticated with OIDC access tokens
+		if db != nil {
+			oidcSrv := deps[0].OIDC
+			verify := func(ctx context.Context, raw string) (uuid.UUID, error) {
+				info, err := oidcSrv.VerifyAccessToken(ctx, raw)
+				if err != nil {
+					if errors.Is(err, oidc.ErrInvalidAccessToken) {
+						return uuid.Nil, middleware.ErrBearerRejected
+					}
+					return uuid.Nil, err
+				}
+				return info.UserID, nil
+			}
+			authzHdlr := handler.NewAuthzHandler(
+				repository.NewAuthzAdminRepository(db),
+				userRepo,
+				service.NewAuthzService(repository.NewAuthzRepository(db)),
+				cfg.PortalClientID,
+			)
+			authzHdlr.Register(app.Group("/v1/authz", middleware.RequireBearerUser(verify)))
+		}
 	}
 
 	// Root, Health, and Telemetry routes
