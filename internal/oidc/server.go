@@ -59,6 +59,9 @@ func New(ctx context.Context, opts *Options, db *database.DB, users repository.U
 	if err != nil || issuerURL.Host == "" || (issuerURL.Path != "" && issuerURL.Path != "/") {
 		return nil, fmt.Errorf("oidc: issuer %q must be an absolute URL without a path", opts.Issuer)
 	}
+	if opts.PortalClientID == "" || opts.PortalURL == "" {
+		return nil, errors.New("oidc: portal URL and portal client id are required")
+	}
 	secrets, err := deriveSecrets(opts.Secret)
 	if err != nil {
 		return nil, err
