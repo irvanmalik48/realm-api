@@ -1,0 +1,208 @@
+{
+  "description": "Condition operators, type-level checks and edge cases",
+  "cases": [
+    {
+      "name": "ownership by implicit equality",
+      "rules": [{ "action": "update", "subject": "hq:Post", "conditions": { "authorId": "u1" } }],
+      "checks": [
+        { "action": "update", "subject": "hq:Post", "object": { "authorId": "u1" }, "expected": true },
+        { "action": "update", "subject": "hq:Post", "object": { "authorId": "u2" }, "expected": false },
+        { "action": "update", "subject": "hq:Post", "object": {}, "expected": false },
+        { "action": "update", "subject": "hq:Post", "expected": true }
+      ]
+    },
+    {
+      "name": "conditional deny is skipped for type-level checks",
+      "rules": [
+        { "action": "read", "subject": "hq:Post" },
+        { "action": "read", "subject": "hq:Post", "inverted": true, "conditions": { "isPublished": false } }
+      ],
+      "checks": [
+        { "action": "read", "subject": "hq:Post", "expected": true },
+        { "action": "read", "subject": "hq:Post", "object": { "isPublished": false }, "expected": false },
+        { "action": "read", "subject": "hq:Post", "object": { "isPublished": true }, "expected": true }
+      ]
+    },
+    {
+      "name": "several fields are ANDed",
+      "rules": [{ "action": "update", "subject": "hq:Post", "conditions": { "authorId": "u1", "isPublished": false } }],
+      "checks": [
+        { "action": "update", "subject": "hq:Post", "object": { "authorId": "u1", "isPublished": false }, "expected": true },
+        { "action": "update", "subject": "hq:Post", "object": { "authorId": "u1", "isPublished": true }, "expected": false }
+      ]
+    },
+    {
+      "name": "eq and ne",
+      "rules": [
+        { "action": "read", "subject": "a", "conditions": { "status": { "$eq": "open" } } },
+        { "action": "read", "subject": "b", "conditions": { "status": { "$ne": "closed" } } }
+      ],
+      "checks": [
+        { "action": "read", "subject": "a", "object": { "status": "open" }, "expected": true },
+        { "action": "read", "subject": "a", "object": { "status": "closed" }, "expected": false },
+        { "action": "read", "subject": "b", "object": { "status": "open" }, "expected": true },
+        { "action": "read", "subject": "b", "object": { "status": "closed" }, "expected": false },
+        { "action": "read", "subject": "b", "object": {}, "expected": true }
+      ]
+    },
+    {
+      "name": "in and nin",
+      "rules": [
+        { "action": "read", "subject": "a", "conditions": { "role": { "$in": ["editor", "owner"] } } },
+        { "action": "read", "subject": "b", "conditions": { "role": { "$nin": ["banned"] } } }
+      ],
+      "checks": [
+        { "action": "read", "subject": "a", "object": { "role": "owner" }, "expected": true },
+        { "action": "read", "subject": "a", "object": { "role": "viewer" }, "expected": false },
+        { "action": "read", "subject": "a", "object": {}, "expected": false },
+        { "action": "read", "subject": "b", "object": { "role": "viewer" }, "expected": true },
+        { "action": "read", "subject": "b", "object": { "role": "banned" }, "expected": false },
+        { "action": "read", "subject": "b", "object": {}, "expected": true }
+      ]
+    },
+    {
+      "name": "array fields",
+      "rules": [
+        { "action": "read", "subject": "eq", "conditions": { "tags": "go" } },
+        { "action": "read", "subject": "in", "conditions": { "tags": { "$in": ["go", "rust"] } } },
+        { "action": "read", "subject": "nin", "conditions": { "tags": { "$nin": ["draft"] } } },
+        { "action": "read", "subject": "ne", "conditions": { "tags": { "$ne": "draft" } } },
+        { "action": "read", "subject": "all", "conditions": { "tags": { "$all": ["go", "web"] } } },
+        { "action": "read", "subject": "size", "conditions": { "tags": { "$size": 2 } } }
+      ],
+      "checks": [
+        { "action": "read", "subject": "eq", "object": { "tags": ["web", "go"] }, "expected": true },
+        { "action": "read", "subject": "eq", "object": { "tags": ["web"] }, "expected": false },
+        { "action": "read", "subject": "in", "object": { "tags": ["rust"] }, "expected": true },
+        { "action": "read", "subject": "in", "object": { "tags": [] }, "expected": false },
+        { "action": "read", "subject": "nin", "object": { "tags": ["go", "draft"] }, "expected": false },
+        { "action": "read", "subject": "nin", "object": { "tags": ["go"] }, "expected": true },
+        { "action": "read", "subject": "ne", "object": { "tags": ["go", "draft"] }, "expected": false },
+        { "action": "read", "subject": "all", "object": { "tags": ["web", "go", "x"] }, "expected": true },
+        { "action": "read", "subject": "all", "object": { "tags": ["go"] }, "expected": false },
+        { "action": "read", "subject": "all", "object": { "tags": "go" }, "expected": false },
+        { "action": "read", "subject": "size", "object": { "tags": ["a", "b"] }, "expected": true },
+        { "action": "read", "subject": "size", "object": { "tags": ["a"] }, "expected": false },
+        { "action": "read", "subject": "size", "object": { "tags": "ab" }, "expected": false }
+      ]
+    },
+    {
+      "name": "range operators on numbers and strings",
+      "rules": [
+        { "action": "read", "subject": "n", "conditions": { "level": { "$gte": 2, "$lt": 5 } } },
+        { "action": "read", "subject": "s", "conditions": { "date": { "$gt": "2026-01-01", "$lte": "2026-12-31" } } }
+      ],
+      "checks": [
+        { "action": "read", "subject": "n", "object": { "level": 2 }, "expected": true },
+        { "action": "read", "subject": "n", "object": { "level": 4.5 }, "expected": true },
+        { "action": "read", "subject": "n", "object": { "level": 5 }, "expected": false },
+        { "action": "read", "subject": "n", "object": { "level": 1 }, "expected": false },
+        { "action": "read", "subject": "n", "object": { "level": [1, 3] }, "expected": true },
+        { "action": "read", "subject": "s", "object": { "date": "2026-06-15" }, "expected": true },
+        { "action": "read", "subject": "s", "object": { "date": "2026-01-01" }, "expected": false },
+        { "action": "read", "subject": "s", "object": { "date": "2026-12-31" }, "expected": true }
+      ]
+    },
+    {
+      "name": "range operators on missing fields follow JavaScript comparison",
+      "rules": [
+        { "action": "read", "subject": "lt", "conditions": { "age": { "$lt": 18 } } },
+        { "action": "read", "subject": "gt", "conditions": { "age": { "$gt": 18 } } }
+      ],
+      "checks": [
+        { "action": "read", "subject": "lt", "object": {}, "expected": true },
+        { "action": "read", "subject": "gt", "object": {}, "expected": false }
+      ]
+    },
+    {
+      "name": "exists",
+      "rules": [
+        { "action": "read", "subject": "yes", "conditions": { "deletedAt": { "$exists": true } } },
+        { "action": "read", "subject": "no", "conditions": { "deletedAt": { "$exists": false } } },
+        { "action": "read", "subject": "nested", "conditions": { "meta.archivedBy": { "$exists": true } } }
+      ],
+      "checks": [
+        { "action": "read", "subject": "yes", "object": { "deletedAt": null }, "expected": true },
+        { "action": "read", "subject": "yes", "object": {}, "expected": false },
+        { "action": "read", "subject": "no", "object": {}, "expected": true },
+        { "action": "read", "subject": "no", "object": { "deletedAt": "2026-01-01" }, "expected": false },
+        { "action": "read", "subject": "nested", "object": { "meta": { "archivedBy": "u1" } }, "expected": true },
+        { "action": "read", "subject": "nested", "object": { "meta": {} }, "expected": false },
+        { "action": "read", "subject": "nested", "object": {}, "expected": false }
+      ]
+    },
+    {
+      "name": "null equality",
+      "rules": [{ "action": "read", "subject": "a", "conditions": { "parentId": null } }],
+      "checks": [
+        { "action": "read", "subject": "a", "object": { "parentId": null }, "expected": true },
+        { "action": "read", "subject": "a", "object": {}, "expected": false },
+        { "action": "read", "subject": "a", "object": { "parentId": "p1" }, "expected": false }
+      ]
+    },
+    {
+      "name": "booleans and numbers are not coerced for equality",
+      "rules": [
+        { "action": "read", "subject": "b", "conditions": { "flag": true } },
+        { "action": "read", "subject": "n", "conditions": { "count": 1 } }
+      ],
+      "checks": [
+        { "action": "read", "subject": "b", "object": { "flag": true }, "expected": true },
+        { "action": "read", "subject": "b", "object": { "flag": 1 }, "expected": false },
+        { "action": "read", "subject": "n", "object": { "count": 1 }, "expected": true },
+        { "action": "read", "subject": "n", "object": { "count": "1" }, "expected": false }
+      ]
+    },
+    {
+      "name": "dotted paths",
+      "rules": [
+        { "action": "read", "subject": "obj", "conditions": { "author.team": "core" } },
+        { "action": "read", "subject": "arr", "conditions": { "reviewers.id": "u2" } },
+        { "action": "read", "subject": "idx", "conditions": { "reviewers.0.id": "u1" } }
+      ],
+      "checks": [
+        { "action": "read", "subject": "obj", "object": { "author": { "team": "core" } }, "expected": true },
+        { "action": "read", "subject": "obj", "object": { "author": { "team": "web" } }, "expected": false },
+        { "action": "read", "subject": "obj", "object": { "author": null }, "expected": false },
+        { "action": "read", "subject": "obj", "object": {}, "expected": false },
+        { "action": "read", "subject": "arr", "object": { "reviewers": [{ "id": "u1" }, { "id": "u2" }] }, "expected": true },
+        { "action": "read", "subject": "arr", "object": { "reviewers": [{ "id": "u1" }] }, "expected": false },
+        { "action": "read", "subject": "idx", "object": { "reviewers": [{ "id": "u1" }, { "id": "u2" }] }, "expected": true },
+        { "action": "read", "subject": "idx", "object": { "reviewers": [{ "id": "u2" }, { "id": "u1" }] }, "expected": false }
+      ]
+    },
+    {
+      "name": "elemMatch with a nested query and with bare operators",
+      "rules": [
+        { "action": "read", "subject": "doc", "conditions": { "members": { "$elemMatch": { "userId": "u1", "role": { "$in": ["owner", "editor"] } } } } },
+        { "action": "read", "subject": "ops", "conditions": { "scores": { "$elemMatch": { "$gte": 80, "$lt": 90 } } } }
+      ],
+      "checks": [
+        { "action": "read", "subject": "doc", "object": { "members": [{ "userId": "u2", "role": "owner" }, { "userId": "u1", "role": "editor" }] }, "expected": true },
+        { "action": "read", "subject": "doc", "object": { "members": [{ "userId": "u2", "role": "editor" }, { "userId": "u1", "role": "viewer" }] }, "expected": false },
+        { "action": "read", "subject": "doc", "object": { "members": "u1" }, "expected": false },
+        { "action": "read", "subject": "ops", "object": { "scores": [70, 85] }, "expected": true },
+        { "action": "read", "subject": "ops", "object": { "scores": [70, 95] }, "expected": false }
+      ]
+    },
+    {
+      "name": "conditions combined with fields",
+      "rules": [
+        { "action": "update", "subject": "hq:Post", "fields": ["title", "body"], "conditions": { "authorId": "u1" } }
+      ],
+      "checks": [
+        { "action": "update", "subject": "hq:Post", "object": { "authorId": "u1" }, "field": "title", "expected": true },
+        { "action": "update", "subject": "hq:Post", "object": { "authorId": "u1" }, "field": "slug", "expected": false },
+        { "action": "update", "subject": "hq:Post", "object": { "authorId": "u2" }, "field": "title", "expected": false },
+        { "action": "update", "subject": "hq:Post", "field": "title", "expected": true }
+      ]
+    },
+    {
+      "name": "empty conditions match every object",
+      "rules": [{ "action": "read", "subject": "a", "conditions": {} }],
+      "checks": [
+        { "action": "read", "subject": "a", "object": { "x": 1 }, "expected": true }
+      ]
+    }
+  ]
+}
