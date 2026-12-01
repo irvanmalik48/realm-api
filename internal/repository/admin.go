@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 
 	"github.com/google/uuid"
@@ -146,6 +147,7 @@ func (r *adminRepository) AddAdmin(ctx context.Context, email string, permission
 		return nil, fmt.Errorf("failed to insert admin user: %w", err)
 	}
 	a.User = u
+	r.syncRoles(ctx)
 	return &a, nil
 }
 
@@ -167,6 +169,8 @@ func (r *adminRepository) UpdatePermissions(ctx context.Context, adminID uuid.UU
 		return nil, fmt.Errorf("failed to update admin permissions: %w", err)
 	}
 
+	r.syncRoles(ctx)
+
 	// Fetch user details
 	admin, err := r.GetByID(ctx, adminID)
 	if err != nil {
@@ -184,5 +188,15 @@ func (r *adminRepository) RemoveAdmin(ctx context.Context, adminID uuid.UUID) er
 	if cmdTag.RowsAffected() == 0 {
 		return errors.New("admin not found or is superadmin")
 	}
+	r.syncRoles(ctx)
 	return nil
+}
+
+// syncRoles mirrors admin_users into the RBAC tables right away, so a change made here
+// takes effect without waiting for the next restart. A failure is logged, not returned:
+// the admin_users change itself succeeded and the next sync will catch up.
+func (r *adminRepository) syncRoles(ctx context.Context) {
+	if err := r.db.SyncLegacyAdminRoles(ctx); err != nil {
+		log.Printf("[admin] syncing legacy roles: %v", err)
+	}
 }
