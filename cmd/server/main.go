@@ -83,6 +83,10 @@ func run() error {
 					slog.Info("Superadmin accounts bootstrapped", "count", len(cfg.SuperadminEmails))
 				}
 			}
+
+			if err := db.SyncLegacyAdminRoles(context.Background()); err != nil {
+				slog.Warn("Failed to sync legacy admin roles", "error", err)
+			}
 		}
 	}
 
