@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"github.com/irvanmalik48/realm-api/internal/database"
 	internalGRPC "github.com/irvanmalik48/realm-api/internal/grpc"
 	"github.com/irvanmalik48/realm-api/internal/handler"
+	"github.com/irvanmalik48/realm-api/internal/oidc"
 	"github.com/irvanmalik48/realm-api/internal/queue"
 	"github.com/irvanmalik48/realm-api/internal/repository"
 	"github.com/irvanmalik48/realm-api/internal/router"
@@ -145,6 +147,28 @@ func run() error {
 		}
 	}
 
+	// OpenID Connect provider for single sign-on across realm apps (enabled by OIDC_ISSUER)
+	var oidcServer *oidc.Server
+	if cfg.OIDCIssuer != "" {
+		if db == nil || db.Pool == nil {
+			return errors.New("OIDC_ISSUER is set but no database is available")
+		}
+		userRepo := repository.NewUserRepository(db)
+		oidcCtx, oidcCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		oidcServer, err = oidc.New(oidcCtx, &oidc.Options{
+			Issuer:         cfg.OIDCIssuer,
+			Secret:         cfg.OIDCSecret,
+			PortalURL:      cfg.PortalURL,
+			PortalClientID: cfg.PortalClientID,
+			Limiter:        tokenLimiter,
+		}, db, userRepo, service.NewAuthService(userRepo, pasetoSvc))
+		oidcCancel()
+		if err != nil {
+			return fmt.Errorf("failed to initialize OIDC provider: %w", err)
+		}
+		slog.Info("OIDC provider active", "issuer", cfg.OIDCIssuer)
+	}
+
 	// 1. Initialize & Start gRPC Server with SO_REUSEPORT
 	grpcServer := internalGRPC.NewServer(cfg, db, &internalGRPC.ServerDeps{
 		TokenCache:    tokenCache,
@@ -152,6 +176,7 @@ func run() error {
 		StorageEngine: storageEngine,
 		Queue:         jobQueue,
 		Paseto:        pasetoSvc,
+		OIDC:          oidcServer,
 	})
 	grpcAddr := ":" + cfg.GRPCPort
 
@@ -178,6 +203,7 @@ func run() error {
 		StorageEngine: storageEngine,
 		Queue:         jobQueue,
 		Paseto:        pasetoSvc,
+		OIDC:          oidcServer,
 	})
 	httpAddr := ":" + cfg.Port
 
