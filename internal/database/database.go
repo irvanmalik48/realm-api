@@ -292,6 +292,52 @@ func (db *DB) migrate(ctx context.Context) error {
 	CREATE INDEX IF NOT EXISTS idx_pastes_created_at ON pastes(created_at DESC);
 	CREATE INDEX IF NOT EXISTS idx_pastes_user_id ON pastes(user_id);
 	CREATE INDEX IF NOT EXISTS idx_pastes_expires_at ON pastes(expires_at) WHERE expires_at IS NOT NULL;
+
+	-- Layered RBAC: roles hold ordered CASL raw rules; client_id NULL means a realm-wide role
+	CREATE TABLE IF NOT EXISTS authz_roles (
+		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+		key VARCHAR(100) NOT NULL UNIQUE,
+		client_id VARCHAR(100),
+		name VARCHAR(100) NOT NULL,
+		description TEXT NOT NULL DEFAULT '',
+		rules JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(rules) = 'array'),
+		is_system BOOLEAN NOT NULL DEFAULT false,
+		created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+		updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+	);
+	CREATE INDEX IF NOT EXISTS idx_authz_roles_client_id ON authz_roles(client_id);
+
+	-- A role held by a user, optionally narrowed to a resource scope (CASL conditions)
+	CREATE TABLE IF NOT EXISTS authz_role_assignments (
+		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+		user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		role_id UUID NOT NULL REFERENCES authz_roles(id) ON DELETE CASCADE,
+		scope JSONB CHECK (scope IS NULL OR jsonb_typeof(scope) = 'object'),
+		expires_at TIMESTAMP WITH TIME ZONE,
+		created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+		created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+	);
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_authz_role_assignments_unique
+		ON authz_role_assignments(user_id, role_id, (COALESCE(scope, 'null'::jsonb)));
+	CREATE INDEX IF NOT EXISTS idx_authz_role_assignments_user_id ON authz_role_assignments(user_id);
+
+	-- Rules granted to or revoked from one user directly; deny always wins over allow
+	CREATE TABLE IF NOT EXISTS authz_user_overrides (
+		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+		user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		client_id VARCHAR(100),
+		effect VARCHAR(5) NOT NULL CHECK (effect IN ('allow', 'deny')),
+		rule JSONB NOT NULL CHECK (jsonb_typeof(rule) = 'object'),
+		reason TEXT NOT NULL DEFAULT '',
+		expires_at TIMESTAMP WITH TIME ZONE,
+		created_by UUID REFERENCES users(id) ON DELETE SET NULL,
+		created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+	);
+	CREATE INDEX IF NOT EXISTS idx_authz_user_overrides_user_id ON authz_user_overrides(user_id);
+
+	INSERT INTO authz_roles (key, name, description, rules, is_system)
+	VALUES ('superadmin', 'Superadmin', 'Full access to every app', '[{"action":"manage","subject":"all"}]'::jsonb, true)
+	ON CONFLICT (key) DO NOTHING;
 	`
 
 	_, err := db.Pool.Exec(ctx, query)
@@ -336,4 +382,63 @@ func (db *DB) BootstrapSuperadmins(ctx context.Context, superadminEmails []strin
 		}
 	}
 	return nil
+}
+
+// SyncLegacyAdminRoles mirrors admin_users into the layered RBAC tables while handlers
+// still authorize with legacy scopes. Each legacy scope "resource:action" becomes a
+// system role "legacy:resource:action" holding the CASL rule
+// {action, subject: "api:resource"} ("*" maps to manage, a bare "*" to manage all), and
+// every admin is assigned exactly the roles matching their scopes. Assignments of
+// legacy roles that admin_users no longer backs are removed, so the mirror stays exact.
+func (db *DB) SyncLegacyAdminRoles(ctx context.Context) error {
+	query := `
+	INSERT INTO authz_roles (key, name, description, rules, is_system)
+	SELECT 'legacy:' || p, 'Legacy ' || p, 'Mirrors the legacy admin scope ' || p,
+		CASE
+			WHEN p = '*' THEN '[{"action":"manage","subject":"all"}]'::jsonb
+			ELSE jsonb_build_array(jsonb_build_object(
+				'action', CASE WHEN split_part(p, ':', 2) IN ('', '*') THEN 'manage' ELSE split_part(p, ':', 2) END,
+				'subject', 'api:' || split_part(p, ':', 1)))
+		END,
+		true
+	FROM (SELECT DISTINCT unnest(permissions) AS p FROM admin_users) scopes
+	WHERE p <> ''
+	ON CONFLICT (key) DO NOTHING;
+
+	DELETE FROM authz_role_assignments ra
+	USING authz_roles r
+	WHERE ra.role_id = r.id
+	  AND r.is_system
+	  AND (r.key LIKE 'legacy:%' OR r.key = 'superadmin')
+	  AND NOT EXISTS (
+		SELECT 1 FROM admin_users a
+		WHERE a.user_id = ra.user_id
+		  AND ((r.key = 'superadmin' AND a.is_superadmin)
+		    OR (r.key LIKE 'legacy:%' AND NOT a.is_superadmin AND substr(r.key, 8) = ANY(a.permissions)))
+	  );
+
+	INSERT INTO authz_role_assignments (user_id, role_id)
+	SELECT a.user_id, r.id
+	FROM admin_users a
+	JOIN authz_roles r ON r.key = 'superadmin'
+	WHERE a.is_superadmin
+	ON CONFLICT DO NOTHING;
+
+	INSERT INTO authz_role_assignments (user_id, role_id)
+	SELECT a.user_id, r.id
+	FROM admin_users a
+	CROSS JOIN LATERAL unnest(a.permissions) AS p
+	JOIN authz_roles r ON r.key = 'legacy:' || p
+	WHERE NOT a.is_superadmin
+	ON CONFLICT DO NOTHING;
+	`
+	tx, err := db.Pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to begin legacy role sync: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, query); err != nil {
+		return fmt.Errorf("failed to sync legacy admin roles: %w", err)
+	}
+	return tx.Commit(ctx)
 }
