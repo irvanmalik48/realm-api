@@ -74,7 +74,7 @@ func NewServer(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *grpc.S
 		userRepo = repository.NewUserRepository(db)
 		reactionRepo = repository.NewReactionRepository(db)
 		commentRepo = repository.NewCommentRepository(db)
-		adminRepo = repository.NewAdminRepository(db)
+		adminRepo = service.AbilityBackedAdminRepository(repository.NewAdminRepository(db), service.NewAuthzService(repository.NewAuthzRepository(db)))
 		logRepo = repository.NewLogRepository(db)
 		pasteRepo = repository.NewPasteRepository(db)
 	}
