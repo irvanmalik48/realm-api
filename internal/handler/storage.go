@@ -155,7 +155,9 @@ func (h *StorageHandler) GetFile(c *fiber.Ctx) error {
 
 	if match := c.Get("If-None-Match"); match != "" && (match == etag || match == "*") {
 		// The stream is never handed to fasthttp on this path, so close it here.
-		_ = stream.Close()
+		if stream != nil {
+			_ = stream.Close()
+		}
 		return c.SendStatus(http.StatusNotModified)
 	}
 
