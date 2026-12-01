@@ -38,7 +38,7 @@ func TestUserHandler_ListAndUsers(t *testing.T) {
 
 	// 1. List users
 	req := httptest.NewRequest(http.MethodGet, "/v1/users", nil)
-	resp, err := app.Test(req)
+	resp, err := app.Test(req, -1)
 	if err != nil {
 		t.Fatalf("failed to test request: %v", err)
 	}
@@ -56,7 +56,7 @@ func TestUserHandler_ListAndUsers(t *testing.T) {
 
 	// 2. Delete user
 	delReq := httptest.NewRequest(http.MethodDelete, "/v1/users/"+u1.ID.String(), nil)
-	delResp, err := app.Test(delReq)
+	delResp, err := app.Test(delReq, -1)
 	if err != nil {
 		t.Fatalf("failed to test delete request: %v", err)
 	}
@@ -66,7 +66,7 @@ func TestUserHandler_ListAndUsers(t *testing.T) {
 
 	// 3. Delete non-existent user returns 404
 	delReq2 := httptest.NewRequest(http.MethodDelete, "/v1/users/"+uuid.New().String(), nil)
-	delResp2, err := app.Test(delReq2)
+	delResp2, err := app.Test(delReq2, -1)
 	if err != nil {
 		t.Fatalf("failed to test delete request: %v", err)
 	}
@@ -104,7 +104,7 @@ func TestUserHandler_UpdateAndDeactivate(t *testing.T) {
 	})
 	patchReq := httptest.NewRequest(http.MethodPatch, "/v1/users/"+u.ID.String(), bytes.NewReader(updateBody))
 	patchReq.Header.Set("Content-Type", "application/json")
-	patchResp, err := app.Test(patchReq)
+	patchResp, err := app.Test(patchReq, -1)
 	if err != nil {
 		t.Fatalf("failed to execute patch request: %v", err)
 	}
@@ -133,7 +133,7 @@ func TestUserHandler_UpdateAndDeactivate(t *testing.T) {
 	})
 	deactReq := httptest.NewRequest(http.MethodPatch, "/v1/users/"+u.ID.String(), bytes.NewReader(deactivateBody))
 	deactReq.Header.Set("Content-Type", "application/json")
-	deactResp, err := app.Test(deactReq)
+	deactResp, err := app.Test(deactReq, -1)
 	if err != nil {
 		t.Fatalf("failed to execute deactivation request: %v", err)
 	}
@@ -157,7 +157,7 @@ func TestUserHandler_UpdateAndDeactivate(t *testing.T) {
 	})
 	reactReq := httptest.NewRequest(http.MethodPatch, "/v1/users/"+u.ID.String(), bytes.NewReader(reactivateBody))
 	reactReq.Header.Set("Content-Type", "application/json")
-	reactResp, err := app.Test(reactReq)
+	reactResp, err := app.Test(reactReq, -1)
 	if err != nil {
 		t.Fatalf("failed to execute reactivation request: %v", err)
 	}
