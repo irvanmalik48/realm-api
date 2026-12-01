@@ -515,7 +515,7 @@ func TestAuth_CheckAvailability(t *testing.T) {
 
 	// 1. Initial check on free username and email -> available: true
 	req := httptest.NewRequest(http.MethodGet, "/v1/auth/check?username=freshuser&email=fresh@example.com", nil)
-	resp, err := app.Test(req)
+	resp, err := app.Test(req, -1)
 	if err != nil {
 		t.Fatalf("check request failed: %v", err)
 	}
@@ -542,14 +542,14 @@ func TestAuth_CheckAvailability(t *testing.T) {
 	})
 	regReq := httptest.NewRequest(http.MethodPost, "/v1/auth/register", bytes.NewReader(regBody))
 	regReq.Header.Set("Content-Type", "application/json")
-	regResp, err := app.Test(regReq)
+	regResp, err := app.Test(regReq, -1)
 	if err != nil || regResp.StatusCode != http.StatusCreated {
 		t.Fatalf("failed to register user: %v, code: %d", err, regResp.StatusCode)
 	}
 
 	// 3. Re-check now taken username and email -> available: false
 	req2 := httptest.NewRequest(http.MethodGet, "/v1/auth/check?username=freshuser&email=fresh@example.com", nil)
-	resp2, _ := app.Test(req2)
+	resp2, _ := app.Test(req2, -1)
 	var availResp2 model.CheckAvailabilityResponse
 	body2, _ := io.ReadAll(resp2.Body)
 	_ = json.Unmarshal(body2, &availResp2)
@@ -562,7 +562,7 @@ func TestAuth_CheckAvailability(t *testing.T) {
 
 	// 4. Invalid username format (e.g. too short)
 	req3 := httptest.NewRequest(http.MethodGet, "/v1/auth/check?username=ab", nil)
-	resp3, _ := app.Test(req3)
+	resp3, _ := app.Test(req3, -1)
 	var availResp3 model.CheckAvailabilityResponse
 	body3, _ := io.ReadAll(resp3.Body)
 	_ = json.Unmarshal(body3, &availResp3)
@@ -583,7 +583,7 @@ func TestAuth_SetPassword(t *testing.T) {
 	})
 	regReq := httptest.NewRequest(http.MethodPost, "/v1/auth/register", bytes.NewReader(regBody))
 	regReq.Header.Set("Content-Type", "application/json")
-	regResp, _ := app.Test(regReq)
+	regResp, _ := app.Test(regReq, -1)
 	var regAuthResp model.AuthResponse
 	body, _ := io.ReadAll(regResp.Body)
 	_ = json.Unmarshal(body, &regAuthResp)
@@ -597,7 +597,7 @@ func TestAuth_SetPassword(t *testing.T) {
 	pwdReq := httptest.NewRequest(http.MethodPost, "/v1/auth/password", bytes.NewReader(pwdBody))
 	pwdReq.Header.Set("Content-Type", "application/json")
 	pwdReq.Header.Set("Authorization", "Bearer "+regAuthResp.Token)
-	pwdResp, _ := app.Test(pwdReq)
+	pwdResp, _ := app.Test(pwdReq, -1)
 	if pwdResp.StatusCode != http.StatusBadRequest {
 		t.Errorf("expected status 400 for incorrect current password, got %d", pwdResp.StatusCode)
 	}
@@ -611,7 +611,7 @@ func TestAuth_SetPassword(t *testing.T) {
 	pwdReq2 := httptest.NewRequest(http.MethodPost, "/v1/auth/password", bytes.NewReader(pwdBody2))
 	pwdReq2.Header.Set("Content-Type", "application/json")
 	pwdReq2.Header.Set("Authorization", "Bearer "+regAuthResp.Token)
-	pwdResp2, _ := app.Test(pwdReq2)
+	pwdResp2, _ := app.Test(pwdReq2, -1)
 	if pwdResp2.StatusCode != http.StatusOK {
 		t.Errorf("expected status 200 for valid password update, got %d", pwdResp2.StatusCode)
 	}
