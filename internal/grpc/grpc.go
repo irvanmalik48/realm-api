@@ -1,14 +1,18 @@
 package grpc
 
 import (
+	"context"
+	"errors"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/irvanmalik48/realm-api/internal/auth"
 	"github.com/irvanmalik48/realm-api/internal/config"
 	"github.com/irvanmalik48/realm-api/internal/database"
 	"github.com/irvanmalik48/realm-api/internal/grpc/interceptors"
 	grpcServer "github.com/irvanmalik48/realm-api/internal/grpc/server"
+	"github.com/irvanmalik48/realm-api/internal/oidc"
 	"github.com/irvanmalik48/realm-api/internal/queue"
 	"github.com/irvanmalik48/realm-api/internal/repository"
 	"github.com/irvanmalik48/realm-api/internal/service"
@@ -30,6 +34,7 @@ type ServerDeps struct {
 	AdminRepo     repository.AdminRepository
 	PasteRepo     repository.PasteRepository
 	Paseto        auth.PasetoService
+	OIDC          *oidc.Server
 }
 
 var (
@@ -136,6 +141,21 @@ func NewServer(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *grpc.S
 	commentSvc := service.NewCommentService(commentRepo)
 	pasteSvc := service.NewPasteService(pasteRepo)
 
+	var oidcVerifier interceptors.OIDCVerifier
+	if len(deps) > 0 && deps[0] != nil && deps[0].OIDC != nil {
+		oidcSrv := deps[0].OIDC
+		oidcVerifier = func(ctx context.Context, raw string) (uuid.UUID, error) {
+			info, err := oidcSrv.VerifyAccessToken(ctx, raw)
+			if err != nil {
+				if errors.Is(err, oidc.ErrInvalidAccessToken) {
+					return uuid.Nil, interceptors.ErrTokenRejected
+				}
+				return uuid.Nil, err
+			}
+			return info.UserID, nil
+		}
+	}
+
 	// Create gRPC Server with OpenTelemetry tracing and interceptors
 	maxMsgSize := (cfg.MaxUploadSizeMB + 2) * 1024 * 1024
 	if maxMsgSize <= 0 {
@@ -148,12 +168,12 @@ func NewServer(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *grpc.S
 		grpc.MaxSendMsgSize(maxMsgSize),
 		grpc.ChainUnaryInterceptor(
 			interceptors.ErrorUnaryInterceptor(),
-			interceptors.AuthUnaryInterceptor(pasetoSvc, tokenSvc, tokenLimiter),
+			interceptors.AuthUnaryInterceptor(pasetoSvc, tokenSvc, tokenLimiter, oidcVerifier),
 			interceptors.PolicyUnaryInterceptor(interceptors.MethodPolicies),
 		),
 		grpc.ChainStreamInterceptor(
 			interceptors.ErrorStreamInterceptor(),
-			interceptors.AuthStreamInterceptor(pasetoSvc, tokenSvc, tokenLimiter),
+			interceptors.AuthStreamInterceptor(pasetoSvc, tokenSvc, tokenLimiter, oidcVerifier),
 			interceptors.PolicyStreamInterceptor(interceptors.MethodPolicies),
 		),
 	)
