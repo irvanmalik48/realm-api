@@ -339,6 +339,18 @@ func (db *DB) migrate(ctx context.Context) error {
 	VALUES ('superadmin', 'Superadmin', 'Full access to every app', '[{"action":"manage","subject":"all"}]'::jsonb, true)
 	ON CONFLICT (key) DO NOTHING;
 
+	-- Append-only record of every change to roles, assignments and overrides
+	CREATE TABLE IF NOT EXISTS authz_audit (
+		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+		actor_id UUID REFERENCES users(id) ON DELETE SET NULL,
+		action VARCHAR(50) NOT NULL,
+		target_type VARCHAR(50) NOT NULL,
+		target_id TEXT NOT NULL,
+		details JSONB NOT NULL DEFAULT '{}'::jsonb,
+		created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+	);
+	CREATE INDEX IF NOT EXISTS idx_authz_audit_created_at ON authz_audit(created_at DESC);
+
 	-- OpenID Connect provider: registered client apps (secrets stored as SHA-256 of a random value)
 	CREATE TABLE IF NOT EXISTS oidc_clients (
 		id VARCHAR(100) PRIMARY KEY,
@@ -496,8 +508,9 @@ func (db *DB) BootstrapSuperadmins(ctx context.Context, superadminEmails []strin
 // still authorize with legacy scopes. Each legacy scope "resource:action" becomes a
 // system role "legacy:resource:action" holding the CASL rule
 // {action, subject: "api:resource"} ("*" maps to manage, a bare "*" to manage all), and
-// every admin is assigned exactly the roles matching their scopes. Assignments of
-// legacy roles that admin_users no longer backs are removed, so the mirror stays exact.
+// every admin is assigned exactly the roles matching their scopes. Assignments this sync
+// made (created_by is NULL) that admin_users no longer backs are removed, so the mirror
+// stays exact; assignments an admin made in the portal are left alone.
 func (db *DB) SyncLegacyAdminRoles(ctx context.Context) error {
 	query := `
 	INSERT INTO authz_roles (key, name, description, rules, is_system)
@@ -517,6 +530,7 @@ func (db *DB) SyncLegacyAdminRoles(ctx context.Context) error {
 	USING authz_roles r
 	WHERE ra.role_id = r.id
 	  AND r.is_system
+	  AND ra.created_by IS NULL
 	  AND (r.key LIKE 'legacy:%' OR r.key = 'superadmin')
 	  AND NOT EXISTS (
 		SELECT 1 FROM admin_users a
