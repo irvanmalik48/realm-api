@@ -40,29 +40,19 @@ func Authorize(ctx context.Context, adminRepo repository.AdminRepository, requir
 		return status.Error(codes.Unavailable, "Admin repository unavailable")
 	}
 
-	admin, err := adminRepo.GetByUserID(ctx, userID)
-	if err != nil || admin == nil {
+	if len(requiredScopes) == 0 {
+		// Every call site names its scopes; an empty list must never mean "any admin".
 		return status.Error(codes.PermissionDenied, "Administrator privileges required")
 	}
 
-	if admin.IsSuperadmin {
-		return nil
+	allowed, err := repository.UserHasAnyPermission(ctx, adminRepo, userID, requiredScopes)
+	if err != nil {
+		return internalStatus("checking permissions", err)
 	}
-
-	if len(requiredScopes) == 0 {
-		return nil
+	if !allowed {
+		return status.Errorf(codes.PermissionDenied, "Administrator lacks required permission %v", requiredScopes)
 	}
-
-	for _, reqScope := range requiredScopes {
-		for _, p := range admin.Permissions {
-			if p == "*" || p == reqScope ||
-				(strings.HasSuffix(p, ":*") && strings.HasPrefix(reqScope, strings.TrimSuffix(p, ":*")+":")) {
-				return nil
-			}
-		}
-	}
-
-	return status.Errorf(codes.PermissionDenied, "Administrator lacks required permission %v", requiredScopes)
+	return nil
 }
 
 // internalStatus logs the real cause and returns a generic Internal status so database or
