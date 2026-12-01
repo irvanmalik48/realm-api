@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/google/uuid"
@@ -139,9 +140,12 @@ func (s *Server) RotateSigningKey(ctx context.Context) (string, error) {
 
 // AccessTokenInfo is what a verified access token grants.
 type AccessTokenInfo struct {
-	ClientID string
-	Scopes   []string
-	UserID   uuid.UUID
+	ExpiresAt time.Time
+	// SessionID is the SSO session the token was issued in, when there is one.
+	SessionID *uuid.UUID
+	ClientID  string
+	Scopes    []string
+	UserID    uuid.UUID
 }
 
 // VerifyAccessToken checks an opaque access token issued by this provider against the
@@ -162,5 +166,5 @@ func (s *Server) VerifyAccessToken(ctx context.Context, raw string) (*AccessToke
 		}
 		return nil, err
 	}
-	return &AccessTokenInfo{UserID: t.userID, ClientID: t.clientID, Scopes: t.scopes}, nil
+	return &AccessTokenInfo{UserID: t.userID, ClientID: t.clientID, Scopes: t.scopes, SessionID: t.sessionID, ExpiresAt: t.expiresAt}, nil
 }
