@@ -452,6 +452,7 @@ func (s *Storage) KeySet(ctx context.Context) ([]op.Key, error) {
 type accessToken struct {
 	expiresAt time.Time
 	createdAt time.Time
+	sessionID *uuid.UUID
 	clientID  string
 	scopes    []string
 	audience  []string
@@ -467,13 +468,13 @@ func (s *Storage) liveAccessToken(ctx context.Context, tokenID, subject string) 
 	}
 	t := &accessToken{}
 	err = s.db.Pool.QueryRow(ctx, `
-		SELECT t.client_id, t.user_id, t.scopes, t.audience, t.created_at, t.expires_at
+		SELECT t.client_id, t.user_id, t.session_id, t.scopes, t.audience, t.created_at, t.expires_at
 		FROM oidc_access_tokens t
 		JOIN users u ON u.id = t.user_id AND u.is_active
 		LEFT JOIN oidc_sessions os ON os.id = t.session_id
 		WHERE t.id = $1 AND t.revoked_at IS NULL AND t.expires_at > NOW()
 		  AND (t.session_id IS NULL OR (os.revoked_at IS NULL AND os.expires_at > NOW()))`, id,
-	).Scan(&t.clientID, &t.userID, &t.scopes, &t.audience, &t.createdAt, &t.expiresAt)
+	).Scan(&t.clientID, &t.userID, &t.sessionID, &t.scopes, &t.audience, &t.createdAt, &t.expiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, errNotFound
 	}
