@@ -1,0 +1,83 @@
+{
+  "description": "Action and subject matching, manage/all wildcards and rule precedence",
+  "cases": [
+    {
+      "name": "plain allow",
+      "rules": [{ "action": "read", "subject": "hq:Post" }],
+      "checks": [
+        { "action": "read", "subject": "hq:Post", "expected": true },
+        { "action": "update", "subject": "hq:Post", "expected": false },
+        { "action": "read", "subject": "hq:Comment", "expected": false }
+      ]
+    },
+    {
+      "name": "array action and subject",
+      "rules": [{ "action": ["read", "update"], "subject": ["hq:Post", "hq:Comment"] }],
+      "checks": [
+        { "action": "update", "subject": "hq:Comment", "expected": true },
+        { "action": "delete", "subject": "hq:Post", "expected": false }
+      ]
+    },
+    {
+      "name": "manage matches any action",
+      "rules": [{ "action": "manage", "subject": "hq:Post" }],
+      "checks": [
+        { "action": "publish", "subject": "hq:Post", "expected": true },
+        { "action": "manage", "subject": "hq:Post", "expected": true },
+        { "action": "read", "subject": "hq:Comment", "expected": false }
+      ]
+    },
+    {
+      "name": "all matches any subject",
+      "rules": [{ "action": "read", "subject": "all" }],
+      "checks": [
+        { "action": "read", "subject": "pbin:Paste", "expected": true },
+        { "action": "delete", "subject": "pbin:Paste", "expected": false }
+      ]
+    },
+    {
+      "name": "rule without subject applies to every subject",
+      "rules": [{ "action": "read" }],
+      "checks": [{ "action": "read", "subject": "portal:User", "expected": true }]
+    },
+    {
+      "name": "checking manage needs a manage rule",
+      "rules": [{ "action": ["read", "update", "delete"], "subject": "hq:Post" }],
+      "checks": [{ "action": "manage", "subject": "hq:Post", "expected": false }]
+    },
+    {
+      "name": "checking all needs an all rule",
+      "rules": [{ "action": "read", "subject": "hq:Post" }],
+      "checks": [{ "action": "read", "subject": "all", "expected": false }]
+    },
+    {
+      "name": "later deny overrides earlier allow",
+      "rules": [
+        { "action": "manage", "subject": "all" },
+        { "action": "delete", "subject": "portal:User", "inverted": true }
+      ],
+      "checks": [
+        { "action": "delete", "subject": "portal:User", "expected": false },
+        { "action": "update", "subject": "portal:User", "expected": true }
+      ]
+    },
+    {
+      "name": "later allow overrides earlier deny",
+      "rules": [
+        { "action": "delete", "subject": "portal:User", "inverted": true },
+        { "action": "manage", "subject": "all" }
+      ],
+      "checks": [{ "action": "delete", "subject": "portal:User", "expected": true }]
+    },
+    {
+      "name": "deny alone never grants",
+      "rules": [{ "action": "read", "subject": "hq:Post", "inverted": true }],
+      "checks": [{ "action": "read", "subject": "hq:Post", "expected": false }]
+    },
+    {
+      "name": "no rules",
+      "rules": [],
+      "checks": [{ "action": "read", "subject": "hq:Post", "expected": false }]
+    }
+  ]
+}
