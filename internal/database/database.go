@@ -338,6 +338,114 @@ func (db *DB) migrate(ctx context.Context) error {
 	INSERT INTO authz_roles (key, name, description, rules, is_system)
 	VALUES ('superadmin', 'Superadmin', 'Full access to every app', '[{"action":"manage","subject":"all"}]'::jsonb, true)
 	ON CONFLICT (key) DO NOTHING;
+
+	-- OpenID Connect provider: registered client apps (secrets stored as SHA-256 of a random value)
+	CREATE TABLE IF NOT EXISTS oidc_clients (
+		id VARCHAR(100) PRIMARY KEY,
+		name VARCHAR(100) NOT NULL,
+		secret_hash VARCHAR(64) NOT NULL,
+		redirect_uris TEXT[] NOT NULL,
+		post_logout_redirect_uris TEXT[] NOT NULL DEFAULT '{}',
+		allowed_scopes TEXT[] NOT NULL DEFAULT '{}',
+		first_party BOOLEAN NOT NULL DEFAULT false,
+		allow_refresh BOOLEAN NOT NULL DEFAULT true,
+		require_mfa BOOLEAN NOT NULL DEFAULT false,
+		dev_mode BOOLEAN NOT NULL DEFAULT false,
+		disabled_at TIMESTAMP WITH TIME ZONE,
+		created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+		updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+	);
+
+	-- Single sign-on sessions at the provider; the browser cookie holds a random value whose hash is stored
+	CREATE TABLE IF NOT EXISTS oidc_sessions (
+		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+		token_hash VARCHAR(64) NOT NULL UNIQUE,
+		user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		amr TEXT[] NOT NULL DEFAULT '{}',
+		acr VARCHAR(20) NOT NULL DEFAULT '',
+		auth_time TIMESTAMP WITH TIME ZONE NOT NULL,
+		created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+		last_seen_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+		expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+		revoked_at TIMESTAMP WITH TIME ZONE
+	);
+	CREATE INDEX IF NOT EXISTS idx_oidc_sessions_user_id ON oidc_sessions(user_id);
+
+	-- Pending and completed /authorize requests; binding_hash ties a request to the browser that started it
+	CREATE TABLE IF NOT EXISTS oidc_auth_requests (
+		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+		client_id VARCHAR(100) NOT NULL REFERENCES oidc_clients(id) ON DELETE CASCADE,
+		redirect_uri TEXT NOT NULL,
+		scopes TEXT[] NOT NULL DEFAULT '{}',
+		state TEXT NOT NULL DEFAULT '',
+		nonce TEXT NOT NULL DEFAULT '',
+		response_type VARCHAR(40) NOT NULL,
+		response_mode VARCHAR(40) NOT NULL DEFAULT '',
+		code_challenge VARCHAR(128) NOT NULL,
+		code_challenge_method VARCHAR(10) NOT NULL,
+		prompt TEXT[] NOT NULL DEFAULT '{}',
+		max_age INT,
+		login_hint TEXT NOT NULL DEFAULT '',
+		acr_values TEXT[] NOT NULL DEFAULT '{}',
+		binding_hash VARCHAR(64),
+		user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+		session_id UUID REFERENCES oidc_sessions(id) ON DELETE CASCADE,
+		auth_time TIMESTAMP WITH TIME ZONE,
+		amr TEXT[] NOT NULL DEFAULT '{}',
+		acr VARCHAR(20) NOT NULL DEFAULT '',
+		pending_user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+		pending_amr TEXT[] NOT NULL DEFAULT '{}',
+		completion_hash VARCHAR(64) UNIQUE,
+		done BOOLEAN NOT NULL DEFAULT false,
+		code_hash VARCHAR(64) UNIQUE,
+		created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+		expires_at TIMESTAMP WITH TIME ZONE NOT NULL
+	);
+	CREATE INDEX IF NOT EXISTS idx_oidc_auth_requests_expires_at ON oidc_auth_requests(expires_at);
+
+	CREATE TABLE IF NOT EXISTS oidc_refresh_tokens (
+		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+		token_hash VARCHAR(64) NOT NULL UNIQUE,
+		family_id UUID NOT NULL,
+		client_id VARCHAR(100) NOT NULL REFERENCES oidc_clients(id) ON DELETE CASCADE,
+		user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		session_id UUID REFERENCES oidc_sessions(id) ON DELETE SET NULL,
+		scopes TEXT[] NOT NULL DEFAULT '{}',
+		audience TEXT[] NOT NULL DEFAULT '{}',
+		amr TEXT[] NOT NULL DEFAULT '{}',
+		auth_time TIMESTAMP WITH TIME ZONE NOT NULL,
+		created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+		expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+		used_at TIMESTAMP WITH TIME ZONE,
+		revoked_at TIMESTAMP WITH TIME ZONE
+	);
+	CREATE INDEX IF NOT EXISTS idx_oidc_refresh_tokens_family_id ON oidc_refresh_tokens(family_id);
+	CREATE INDEX IF NOT EXISTS idx_oidc_refresh_tokens_user_client ON oidc_refresh_tokens(user_id, client_id);
+
+	CREATE TABLE IF NOT EXISTS oidc_access_tokens (
+		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+		client_id VARCHAR(100) NOT NULL REFERENCES oidc_clients(id) ON DELETE CASCADE,
+		user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+		session_id UUID REFERENCES oidc_sessions(id) ON DELETE SET NULL,
+		refresh_family_id UUID,
+		scopes TEXT[] NOT NULL DEFAULT '{}',
+		audience TEXT[] NOT NULL DEFAULT '{}',
+		created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+		expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+		revoked_at TIMESTAMP WITH TIME ZONE
+	);
+	CREATE INDEX IF NOT EXISTS idx_oidc_access_tokens_user_client ON oidc_access_tokens(user_id, client_id);
+	CREATE INDEX IF NOT EXISTS idx_oidc_access_tokens_expires_at ON oidc_access_tokens(expires_at);
+
+	-- ID token signing keys; private keys are sealed with a key derived from OIDC_SECRET
+	CREATE TABLE IF NOT EXISTS oidc_signing_keys (
+		id VARCHAR(64) PRIMARY KEY,
+		algorithm VARCHAR(20) NOT NULL,
+		public_key BYTEA NOT NULL,
+		private_key_sealed BYTEA NOT NULL,
+		created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+		retired_at TIMESTAMP WITH TIME ZONE
+	);
 	`
 
 	_, err := db.Pool.Exec(ctx, query)
