@@ -136,7 +136,7 @@ func (s *pasetoService) baseClaims(user *model.User, purpose string, duration ti
 	}
 }
 
-func (s *pasetoService) encrypt(claims model.UserClaims) (string, error) {
+func (s *pasetoService) encrypt(claims *model.UserClaims) (string, error) {
 	token, err := s.paseto.Encrypt(s.symmetricKey, claims, nil)
 	if err != nil {
 		return "", fmt.Errorf("failed to encrypt paseto token: %w", err)
@@ -151,7 +151,7 @@ func (s *pasetoService) GenerateToken(user *model.User, duration time.Duration) 
 
 func (s *pasetoService) IssueSessionToken(user *model.User, duration time.Duration) (string, string, time.Time, error) {
 	claims := s.baseClaims(user, PurposeAuth, duration)
-	token, err := s.encrypt(claims)
+	token, err := s.encrypt(&claims)
 	if err != nil {
 		return "", "", time.Time{}, err
 	}
@@ -169,7 +169,7 @@ func (s *pasetoService) GenerateDerivedToken(user *model.User, purpose, sessionI
 	claims := s.baseClaims(user, purpose, duration)
 	claims.SessionID = sessionID
 	claims.Nonce = nonce
-	return s.encrypt(claims)
+	return s.encrypt(&claims)
 }
 
 func (s *pasetoService) VerifyToken(tokenString string) (*model.UserClaims, error) {
