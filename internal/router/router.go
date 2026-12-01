@@ -102,7 +102,7 @@ func New(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *fiber.App {
 		userRepo = repository.NewUserRepository(db)
 		reactionRepo = repository.NewReactionRepository(db)
 		commentRepo = repository.NewCommentRepository(db)
-		adminRepo = repository.NewAdminRepository(db)
+		adminRepo = service.AbilityBackedAdminRepository(repository.NewAdminRepository(db), service.NewAuthzService(repository.NewAuthzRepository(db)))
 	}
 
 	var storageEngine storage.Engine
