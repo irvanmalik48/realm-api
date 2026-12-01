@@ -263,8 +263,8 @@ func (c *UserClaims) Session() string {
 
 // SessionState is the server-side view of a login session used to validate tokens.
 type SessionState struct {
-	UserID     uuid.UUID
 	ExpiresAt  time.Time
+	UserID     uuid.UUID
 	UserActive bool
 	Revoked    bool
 }
