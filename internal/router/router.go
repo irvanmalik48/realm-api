@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v2"
+	"github.com/gofiber/fiber/v2/middleware/adaptor"
 	"github.com/gofiber/fiber/v2/middleware/compress"
 	"github.com/gofiber/fiber/v2/middleware/cors"
 	"github.com/gofiber/fiber/v2/middleware/limiter"
@@ -16,6 +17,7 @@ import (
 	"github.com/irvanmalik48/realm-api/internal/database"
 	"github.com/irvanmalik48/realm-api/internal/handler"
 	"github.com/irvanmalik48/realm-api/internal/middleware"
+	"github.com/irvanmalik48/realm-api/internal/oidc"
 	"github.com/irvanmalik48/realm-api/internal/openapi"
 	"github.com/irvanmalik48/realm-api/internal/queue"
 	"github.com/irvanmalik48/realm-api/internal/repository"
@@ -29,6 +31,7 @@ type ServerDeps struct {
 	StorageEngine storage.Engine
 	Paseto        auth.PasetoService
 	Queue         queue.Queue
+	OIDC          *oidc.Server
 }
 
 func New(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *fiber.App {
@@ -188,6 +191,15 @@ func New(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *fiber.App {
 
 	// Detailed runtime telemetry exposes internals; only admins with telemetry access may read it
 	requireTelemetry := middleware.RequireTokenOrUserAuth(tokenSvc, pasetoSvc, adminRepo, tokenLimiter, "system:telemetry")
+
+	// OpenID Connect provider: discovery, protocol endpoints, browser login steps and the portal login API
+	if len(deps) > 0 && deps[0] != nil && deps[0].OIDC != nil {
+		oidcHandler := adaptor.HTTPHandler(deps[0].OIDC.Handler())
+		app.All("/.well-known/openid-configuration", oidcHandler)
+		app.All("/oauth2/*", oidcHandler)
+		app.All("/oidc/*", oidcHandler)
+		app.All("/v1/oidc/*", oidcHandler)
+	}
 
 	// Root, Health, and Telemetry routes
 	app.Get("/", rootHdlr.Handle)
