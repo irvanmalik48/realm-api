@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,6 +26,8 @@ import (
 // MockPasteRepository for testing service logic without postgres
 type mockPasteRepository struct {
 	pastes map[string]*model.Paste
+	// mu guards pastes: the service bumps view counts from a background goroutine.
+	mu sync.Mutex
 }
 
 func newMockPasteRepository() *mockPasteRepository {
@@ -34,6 +37,9 @@ func newMockPasteRepository() *mockPasteRepository {
 }
 
 func (m *mockPasteRepository) CreatePaste(ctx context.Context, paste *model.Paste) (*model.Paste, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	if paste.Slug == "" {
 		slug, err := repository.Generate7LetterSlug()
 		if err != nil {
@@ -52,6 +58,9 @@ func (m *mockPasteRepository) CreatePaste(ctx context.Context, paste *model.Past
 }
 
 func (m *mockPasteRepository) GetPasteBySlug(ctx context.Context, slug string) (*model.Paste, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	p, ok := m.pastes[slug]
 	if !ok {
 		return nil, repository.ErrPasteNotFound
@@ -67,6 +76,9 @@ func (m *mockPasteRepository) GetPasteBySlug(ctx context.Context, slug string) (
 }
 
 func (m *mockPasteRepository) IncrementViews(ctx context.Context, slug string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	if p, ok := m.pastes[slug]; ok {
 		p.Views++
 	}
@@ -74,6 +86,9 @@ func (m *mockPasteRepository) IncrementViews(ctx context.Context, slug string) e
 }
 
 func (m *mockPasteRepository) ListPastes(ctx context.Context, search, syntax string, isPublicOnly *bool, userID *uuid.UUID, limit, offset int) (*model.PastesListResponse, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	var list []model.PasteSummaryDTO
 	for _, p := range m.pastes {
 		if p.ExpiresAt != nil && p.ExpiresAt.Before(time.Now()) {
@@ -97,8 +112,8 @@ func (m *mockPasteRepository) ListPastes(ctx context.Context, search, syntax str
 			Views:         p.Views,
 			Size:          len(p.Content),
 			ExpiresAt:     p.ExpiresAt,
-			CreatedAt:   p.CreatedAt,
-			UpdatedAt:   p.UpdatedAt,
+			CreatedAt:     p.CreatedAt,
+			UpdatedAt:     p.UpdatedAt,
 		})
 	}
 	return &model.PastesListResponse{
@@ -108,6 +123,9 @@ func (m *mockPasteRepository) ListPastes(ctx context.Context, search, syntax str
 }
 
 func (m *mockPasteRepository) DeletePaste(ctx context.Context, slug string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
 	if _, ok := m.pastes[slug]; !ok {
 		return repository.ErrPasteNotFound
 	}
@@ -194,7 +212,9 @@ func TestPasteService_CreateAndGet(t *testing.T) {
 
 	// 5. Test expired paste
 	expiredTime := time.Now().Add(-1 * time.Minute)
+	repo.mu.Lock()
 	repo.pastes[paste.Slug].ExpiresAt = &expiredTime
+	repo.mu.Unlock()
 	_, err = svc.GetPasteBySlug(ctx, paste.Slug, "")
 	if err != repository.ErrPasteExpired {
 		t.Errorf("expected ErrPasteExpired for past expires_at, got %v", err)
@@ -230,7 +250,9 @@ func TestPasteService_PasswordEncryption(t *testing.T) {
 	}
 
 	// In repository, content must be encrypted with $paste_v1$
+	repo.mu.Lock()
 	storedInRepo := repo.pastes[paste.Slug]
+	repo.mu.Unlock()
 	if storedInRepo.Content == originalContent {
 		t.Errorf("stored content in repository must not be plaintext!")
 	}
