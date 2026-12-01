@@ -90,6 +90,12 @@ type AuthService interface {
 	Logout(ctx context.Context, userID uuid.UUID, sessionID string) error
 	// LogoutOthers revokes every session of the user except the given one (pass "" to revoke all).
 	LogoutOthers(ctx context.Context, userID uuid.UUID, exceptSessionID string) error
+	// AuthenticatePassword checks a password login without issuing a session. It returns the
+	// active user, whose TwoFactorEnabled flag says whether a second factor is still owed.
+	AuthenticatePassword(ctx context.Context, identifier, password string) (*model.User, error)
+	// VerifySecondFactor checks a TOTP or recovery code for an active user with 2FA enabled,
+	// with per-account rate limiting and TOTP replay protection.
+	VerifySecondFactor(ctx context.Context, userID uuid.UUID, code string) (*model.User, error)
 }
 
 type authService struct {
@@ -231,30 +237,38 @@ func (s *authService) Register(ctx context.Context, input model.RegisterInput) (
 }
 
 func (s *authService) Login(ctx context.Context, input model.LoginInput) (*model.AuthResponse, error) {
+	user, err := s.AuthenticatePassword(ctx, input.Identifier, input.Password)
+	if err != nil {
+		return nil, err
+	}
+	return s.loginResponse(ctx, user, "Login successful")
+}
+
+func (s *authService) AuthenticatePassword(ctx context.Context, identifier, password string) (*model.User, error) {
 	if s.userRepo == nil {
 		return nil, ErrDatabaseUnavailable
 	}
 
-	identifier := strings.TrimSpace(input.Identifier)
-	if identifier == "" || input.Password == "" {
+	identifier = strings.TrimSpace(identifier)
+	if identifier == "" || password == "" {
 		return nil, ErrInvalidCredentials
 	}
 
 	user, err := s.userRepo.GetByIdentifier(ctx, identifier)
 	if err != nil {
 		if errors.Is(err, repository.ErrUserNotFound) {
-			_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(input.Password))
+			_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(password))
 			return nil, ErrInvalidCredentials
 		}
 		return nil, err
 	}
 
 	if user.PasswordHash == nil || *user.PasswordHash == "" {
-		_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(input.Password))
+		_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(password))
 		return nil, ErrInvalidCredentials
 	}
 
-	if err := bcrypt.CompareHashAndPassword([]byte(*user.PasswordHash), []byte(input.Password)); err != nil {
+	if err := bcrypt.CompareHashAndPassword([]byte(*user.PasswordHash), []byte(password)); err != nil {
 		return nil, ErrInvalidCredentials
 	}
 
@@ -263,7 +277,7 @@ func (s *authService) Login(ctx context.Context, input model.LoginInput) (*model
 		return nil, ErrAccountDeactivated
 	}
 
-	return s.loginResponse(ctx, user, "Login successful")
+	return user, nil
 }
 
 func (s *authService) HandleOAuthLogin(ctx context.Context, userInfo *OAuthUserInfo) (*model.AuthResponse, error) {
@@ -883,6 +897,34 @@ func (s *authService) Verify2FA(ctx context.Context, tempToken, code string) (*m
 		return nil, Err2FASessionInvalid
 	}
 
+	user, err := s.VerifySecondFactor(ctx, userID, code)
+	if err != nil {
+		if errors.Is(err, repository.ErrUserNotFound) {
+			return nil, Err2FASessionInvalid
+		}
+		return nil, err
+	}
+
+	token, err := s.issueSession(ctx, user)
+	if err != nil {
+		return nil, err
+	}
+
+	accounts := s.getConnectedAccounts(ctx, user.ID)
+
+	return &model.AuthResponse{
+		Status:  "success",
+		Message: "Authentication successful",
+		Token:   token,
+		User:    user.ToDTOWithAccounts(accounts),
+	}, nil
+}
+
+func (s *authService) VerifySecondFactor(ctx context.Context, userID uuid.UUID, code string) (*model.User, error) {
+	if s.userRepo == nil {
+		return nil, ErrDatabaseUnavailable
+	}
+
 	// Per-account limit on top of the per-IP limiter, so distributed guessing cannot brute force 6 digits
 	if allowed, _, _ := s.attempts.Allow("2fa-verify:"+userID.String(), twoFactorAttemptsPerMin); !allowed {
 		return nil, Err2FATooManyAttempts
@@ -890,9 +932,6 @@ func (s *authService) Verify2FA(ctx context.Context, tempToken, code string) (*m
 
 	user, err := s.userRepo.GetByID(ctx, userID)
 	if err != nil {
-		if errors.Is(err, repository.ErrUserNotFound) {
-			return nil, Err2FASessionInvalid
-		}
 		return nil, err
 	}
 
@@ -919,18 +958,5 @@ func (s *authService) Verify2FA(ctx context.Context, tempToken, code string) (*m
 	if !valid {
 		return nil, Err2FAInvalidCode
 	}
-
-	token, err := s.issueSession(ctx, user)
-	if err != nil {
-		return nil, err
-	}
-
-	accounts := s.getConnectedAccounts(ctx, user.ID)
-
-	return &model.AuthResponse{
-		Status:  "success",
-		Message: "Authentication successful",
-		Token:   token,
-		User:    user.ToDTOWithAccounts(accounts),
-	}, nil
+	return user, nil
 }
