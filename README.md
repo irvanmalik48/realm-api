@@ -143,6 +143,18 @@ Enabled when `OIDC_ISSUER` is set. Only the authorization code flow with S256 PK
 
 Access tokens from the provider are also accepted as `Authorization: Bearer` credentials on gRPC.
 
+### Permissions (CASL)
+
+Permissions are CASL raw rules held in roles (`authz_roles`), granted through assignments (optionally scoped and expiring) and per-user allow/deny overrides, then compiled in that order with guardrails last. The admin API below needs an OIDC access token and checks every call against the caller's own rules for the portal client (`portal:Role`, `portal:User`, `portal:RoleAssignment`, `portal:UserOverride`, `portal:AuditLog`). Every change is recorded in `authz_audit`.
+
+- `GET /v1/authz/ability?client_id=`: The caller's compiled rules for an app, for UI gating.
+- `POST /v1/authz/simulate`: Whether a user may perform an action, with the deciding rule.
+- `GET|POST /v1/authz/roles`, `PUT|DELETE /v1/authz/roles/{id}`: Manage roles (system roles are read-only).
+- `GET /v1/authz/users`, `GET /v1/authz/users/{id}`: Find users and view their assignments and overrides.
+- `POST /v1/authz/assignments`, `DELETE /v1/authz/assignments/{id}`: Grant or revoke a role.
+- `POST /v1/authz/overrides`, `DELETE /v1/authz/overrides/{id}`: Add or remove a per-user rule.
+- `GET /v1/authz/audit`: Recent permission changes.
+
 ### Storage Service
 
 - `POST /v1/storage/upload`: Upload a file via raw binary body or `multipart/form-data` (up to 50 MB). JSON payloads are strictly rejected.
