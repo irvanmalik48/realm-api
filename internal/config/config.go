@@ -160,10 +160,11 @@ func Load() *Config {
 
 		PASETOSymmetricKey: pasetoKey,
 
-		OIDCIssuer:  strings.TrimRight(getEnv("OIDC_ISSUER", ""), "/"),
-		OIDCSecret:  oidcSecret,
-		PortalURL:   strings.TrimRight(getEnv("PORTAL_URL", "http://localhost:3002"), "/"),
-		FrontendURL: getEnv("FRONTEND_URL", "http://localhost:3000"),
+		OIDCIssuer:     strings.TrimRight(getEnv("OIDC_ISSUER", ""), "/"),
+		OIDCSecret:     oidcSecret,
+		PortalURL:      strings.TrimRight(getEnv("PORTAL_URL", "http://localhost:3002"), "/"),
+		PortalClientID: getEnv("PORTAL_CLIENT_ID", "realm-portal"),
+		FrontendURL:    getEnv("FRONTEND_URL", "http://localhost:3000"),
 
 		GoogleClientID:     getEnv("GOOGLE_CLIENT_ID", ""),
 		GoogleClientSecret: getEnv("GOOGLE_CLIENT_SECRET", ""),
