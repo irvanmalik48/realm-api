@@ -56,6 +56,16 @@ func run() error {
 		handleRevoke(ctx, svc, os.Args[2:])
 	case "inspect":
 		handleInspect(ctx, svc, os.Args[2:])
+	case "oidc-client-create":
+		return handleOIDCClientCreate(ctx, db, os.Args[2:])
+	case "oidc-client-list":
+		return handleOIDCClientList(ctx, db)
+	case "oidc-client-rotate-secret":
+		return handleOIDCClientRotateSecret(ctx, db, os.Args[2:])
+	case "oidc-client-disable":
+		return handleOIDCClientDisable(ctx, db, os.Args[2:])
+	case "oidc-rotate-key":
+		return handleOIDCRotateKey(ctx, db, cfg)
 	case "help", "--help", "-h":
 		printUsage()
 	default:
@@ -77,11 +87,17 @@ func printUsage() {
 	fmt.Println("  list      List all generated API tokens")
 	fmt.Println("  revoke    Revoke an active API token by ID")
 	fmt.Println("  inspect   Verify a raw token secret against database")
+	fmt.Println("  oidc-client-create          Register an app that signs in through the OIDC provider")
+	fmt.Println("  oidc-client-list            List registered OIDC clients")
+	fmt.Println("  oidc-client-rotate-secret   Replace an OIDC client secret")
+	fmt.Println("  oidc-client-disable         Disable an OIDC client and revoke its tokens")
+	fmt.Println("  oidc-rotate-key             Start signing ID tokens with a new key")
 	fmt.Println()
 	fmt.Println("Examples:")
 	fmt.Println("  go run ./cmd/token create -name 'production-app' -scopes 'storage:write,contact:read' -rpm 120 -expires 365d")
 	fmt.Println("  go run ./cmd/token list")
 	fmt.Println("  go run ./cmd/token revoke -id <token-uuid>")
+	fmt.Println("  go run ./cmd/token oidc-client-create -id realm-hq -name 'Realm HQ' -redirect https://hq.irvanma.eu.org/api/auth/callback -first-party")
 }
 
 func handleCreate(ctx context.Context, svc service.TokenService, args []string) {
