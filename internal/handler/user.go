@@ -43,10 +43,13 @@ func (h *UserHandler) SetSessionRevoker(r SessionRevoker) {
 	h.revoker = r
 }
 
+// SuperadminLocal is set by the permission middleware when the user may do everything.
+const SuperadminLocal = "caller_is_superadmin"
+
 // callerIsSuperadmin reports whether the request was made by a superadmin session or a wildcard API token.
 func callerIsSuperadmin(c *fiber.Ctx) bool {
-	if admin, ok := c.Locals("admin").(*model.AdminUser); ok && admin != nil {
-		return admin.IsSuperadmin
+	if super, ok := c.Locals(SuperadminLocal).(bool); ok && super {
+		return true
 	}
 	if tok, ok := c.Locals("token").(*model.APIToken); ok && tok != nil {
 		for _, s := range tok.Scopes {
