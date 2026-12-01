@@ -129,13 +129,13 @@ func (st *dbSinkState) worker(db *database.DB) {
 	for {
 		select {
 		case item := <-st.logChan:
-			st.write(db, item)
+			st.write(db, &item)
 		case <-st.done:
 			// Flush whatever is already buffered, then exit.
 			for {
 				select {
 				case item := <-st.logChan:
-					st.write(db, item)
+					st.write(db, &item)
 				default:
 					return
 				}
@@ -144,7 +144,7 @@ func (st *dbSinkState) worker(db *database.DB) {
 	}
 }
 
-func (st *dbSinkState) write(db *database.DB, item dbLogItem) {
+func (st *dbSinkState) write(db *database.DB, item *dbLogItem) {
 	const query = `
 		INSERT INTO system_logs (id, timestamp, level, message, trace_id, span_id, attributes)
 		VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
