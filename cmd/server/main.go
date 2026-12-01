@@ -166,6 +166,8 @@ func run() error {
 		if err != nil {
 			return fmt.Errorf("failed to initialize OIDC provider: %w", err)
 		}
+		// From here on every PASETO-protected route also accepts OIDC access tokens
+		pasetoSvc = oidcServer.WrapPaseto(pasetoSvc, userRepo)
 		slog.Info("OIDC provider active", "issuer", cfg.OIDCIssuer)
 	}
 
