@@ -160,29 +160,17 @@ func requireTokenOrUserAuth(svc service.TokenService, pasetoSvc auth.PasetoServi
 							return handler.ErrorResponse(c, "Forbidden: administrator verification unavailable", http.StatusForbidden)
 						}
 
-						admin, err := adminRepo.GetByUserID(c.Context(), userID)
-						if err != nil || admin == nil {
-							return handler.ErrorResponse(c, "Forbidden: administrator privileges required", http.StatusForbidden)
+						allowed, err := repository.UserHasAnyPermission(c.Context(), adminRepo, userID, requiredScopes)
+						if err != nil {
+							return handler.ErrorResponse(c, "Permissions are temporarily unavailable", http.StatusServiceUnavailable)
 						}
-
-						if !admin.IsSuperadmin {
-							hasPermission := false
-							for _, reqScope := range requiredScopes {
-								for _, perm := range admin.Permissions {
-									if perm == "*" || perm == reqScope || (strings.HasSuffix(perm, ":*") && strings.HasPrefix(reqScope, strings.TrimSuffix(perm, ":*")+":")) {
-										hasPermission = true
-										break
-									}
-								}
-								if hasPermission {
-									break
-								}
-							}
-							if !hasPermission {
-								return handler.ErrorResponse(c, "Forbidden: account lacks required permission", http.StatusForbidden)
-							}
+						if !allowed {
+							return handler.ErrorResponse(c, "Forbidden: account lacks required permission", http.StatusForbidden)
 						}
-						c.Locals("admin", admin)
+						// Handlers that protect administrator accounts need to know whether the caller may do everything.
+						if super, err := repository.UserHasAnyPermission(c.Context(), adminRepo, userID, []string{"*"}); err == nil && super {
+							c.Locals(handler.SuperadminLocal, true)
+						}
 					}
 
 					setUserLocals(c, claims, userID)
