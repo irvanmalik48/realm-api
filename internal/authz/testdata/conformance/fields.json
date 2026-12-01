@@ -1,0 +1,86 @@
+{
+  "description": "Field-level rules and CASL field patterns",
+  "cases": [
+    {
+      "name": "allow listed fields only",
+      "rules": [{ "action": "update", "subject": "hq:Post", "fields": ["title", "body"] }],
+      "checks": [
+        { "action": "update", "subject": "hq:Post", "field": "title", "expected": true },
+        { "action": "update", "subject": "hq:Post", "field": "isPublished", "expected": false },
+        { "action": "update", "subject": "hq:Post", "expected": true }
+      ]
+    },
+    {
+      "name": "single field as string",
+      "rules": [{ "action": "read", "subject": "portal:User", "fields": "email" }],
+      "checks": [
+        { "action": "read", "subject": "portal:User", "field": "email", "expected": true },
+        { "action": "read", "subject": "portal:User", "field": "passwordHash", "expected": false }
+      ]
+    },
+    {
+      "name": "deny one field after full allow",
+      "rules": [
+        { "action": "update", "subject": "hq:Post" },
+        { "action": "update", "subject": "hq:Post", "fields": ["isPublished"], "inverted": true }
+      ],
+      "checks": [
+        { "action": "update", "subject": "hq:Post", "field": "title", "expected": true },
+        { "action": "update", "subject": "hq:Post", "field": "isPublished", "expected": false },
+        { "action": "update", "subject": "hq:Post", "expected": true }
+      ]
+    },
+    {
+      "name": "single star matches one segment",
+      "rules": [{ "action": "read", "subject": "portal:User", "fields": ["profile.*"] }],
+      "checks": [
+        { "action": "read", "subject": "portal:User", "field": "profile", "expected": true },
+        { "action": "read", "subject": "portal:User", "field": "profile.name", "expected": true },
+        { "action": "read", "subject": "portal:User", "field": "profile.address.city", "expected": false },
+        { "action": "read", "subject": "portal:User", "field": "profiles", "expected": false }
+      ]
+    },
+    {
+      "name": "double star matches any depth",
+      "rules": [{ "action": "read", "subject": "portal:User", "fields": ["profile.**"] }],
+      "checks": [
+        { "action": "read", "subject": "portal:User", "field": "profile.address.city", "expected": true },
+        { "action": "read", "subject": "portal:User", "field": "settings.theme", "expected": false }
+      ]
+    },
+    {
+      "name": "leading, middle and trailing stars",
+      "rules": [{ "action": "read", "subject": "portal:Feature", "fields": ["*.enabled", "billing.*.limit", "beta*"] }],
+      "checks": [
+        { "action": "read", "subject": "portal:Feature", "field": "billing.enabled", "expected": true },
+        { "action": "read", "subject": "portal:Feature", "field": "enabled", "expected": false },
+        { "action": "read", "subject": "portal:Feature", "field": "billing.seats.limit", "expected": true },
+        { "action": "read", "subject": "portal:Feature", "field": "billing.limit", "expected": false },
+        { "action": "read", "subject": "portal:Feature", "field": "betaSearch", "expected": true },
+        { "action": "read", "subject": "portal:Feature", "field": "beta", "expected": true },
+        { "action": "read", "subject": "portal:Feature", "field": "alphaSearch", "expected": false }
+      ]
+    },
+    {
+      "name": "special characters in field names are literal",
+      "rules": [{ "action": "read", "subject": "portal:Feature", "fields": ["a+b", "x.y", "q*"] }],
+      "checks": [
+        { "action": "read", "subject": "portal:Feature", "field": "a+b", "expected": true },
+        { "action": "read", "subject": "portal:Feature", "field": "aab", "expected": false },
+        { "action": "read", "subject": "portal:Feature", "field": "x.y", "expected": true },
+        { "action": "read", "subject": "portal:Feature", "field": "xzy", "expected": false }
+      ]
+    },
+    {
+      "name": "field rules do not affect rules without fields",
+      "rules": [
+        { "action": "read", "subject": "hq:Post" },
+        { "action": "update", "subject": "hq:Post", "fields": ["title"] }
+      ],
+      "checks": [
+        { "action": "read", "subject": "hq:Post", "field": "anything", "expected": true },
+        { "action": "update", "subject": "hq:Post", "field": "body", "expected": false }
+      ]
+    }
+  ]
+}
