@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sys
+import urllib.parse
 import urllib.request
 import urllib.error
 
@@ -76,6 +77,9 @@ def parse_post(file_path):
 
 def seed_via_api(api_url, token, posts):
     base = api_url.rstrip("/")
+    # Only allow http(s) so a mistyped --url can never make urllib read local files (file://).
+    if urllib.parse.urlparse(base).scheme not in ("http", "https"):
+        raise SystemExit(f"[ERROR] --url must start with http:// or https://, got: {base}")
     endpoint = f"{base}/v1/posts"
     headers = {
         "Content-Type": "application/json",
@@ -95,6 +99,7 @@ def seed_via_api(api_url, token, posts):
         req = urllib.request.Request(endpoint, data=payload, headers=headers, method="POST")
 
         try:
+            # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- scheme checked above
             with urllib.request.urlopen(req) as resp:
                 if resp.status in (200, 201):
                     print(f"  [SUCCESS] '{slug}' -> {p['title']}")
@@ -107,6 +112,7 @@ def seed_via_api(api_url, token, posts):
             if e.code == 409:
                 update_req = urllib.request.Request(f"{endpoint}/{slug}", data=payload, headers=headers, method="PUT")
                 try:
+                    # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected -- scheme checked above
                     with urllib.request.urlopen(update_req) as u_resp:
                         print(f"  [UPDATED] '{slug}' -> {p['title']}")
                         success_count += 1
