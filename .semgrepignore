@@ -1,0 +1,13 @@
+# Semgrep's built-in defaults stop applying once this file exists, so restate them.
+:include .gitignore
+.git/
+node_modules/
+vendor/
+build/
+dist/
+test/
+tests/
+*_test.go
+
+# Generated protobuf code (protoc-gen-go uses unsafe for raw descriptors).
+pkg/pb/
