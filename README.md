@@ -104,6 +104,10 @@ The HTTP service will listen on `http://localhost:8080` and the gRPC service on 
 | `SMTP_PORT` | `587` | Outgoing SMTP mail server port |
 | `SMTP_USER` | `""` | SMTP username |
 | `SMTP_PASS` | `""` | SMTP password |
+| `OIDC_ISSUER` | `""` | Public base URL of this API; setting it turns on the OpenID Connect provider |
+| `OIDC_SECRET` | `""` | 32-byte hexadecimal key that seals signing keys and access tokens (required with `OIDC_ISSUER` in production) |
+| `PORTAL_URL` | `http://localhost:3002` | realm-portal base URL, where the provider sends users to sign in |
+| `PORTAL_CLIENT_ID` | `realm-portal` | OIDC client id the portal authenticates as when calling the login API |
 
 ---
 
@@ -127,6 +131,17 @@ The HTTP service will listen on `http://localhost:8080` and the gRPC service on 
 - `POST /v1/auth/2fa/setup`: Generate a new TOTP 2FA secret and QR code.
 - `POST /v1/auth/2fa/verify`: Confirm 2FA setup with a 6-digit passcode and receive backup recovery codes.
 - `POST /v1/auth/2fa/disable`: Disable 2FA with current password or recovery code.
+
+### Single Sign-On (OpenID Connect)
+
+Enabled when `OIDC_ISSUER` is set. Only the authorization code flow with S256 PKCE is accepted. ID tokens are signed with Ed25519 (`EdDSA`), access tokens are opaque and revocable, and refresh tokens rotate on every use (reusing one revokes the whole chain).
+
+- `GET /.well-known/openid-configuration`: Discovery document.
+- `GET /oauth2/authorize`, `POST /oauth2/token`, `GET /oauth2/userinfo`, `POST /oauth2/introspect`, `POST /oauth2/revoke`, `GET /oauth2/end_session`, `GET /oauth2/keys`: Standard protocol endpoints.
+- `GET /oidc/login`, `GET /oidc/login/complete`: Browser steps that bind a sign-in to the browser that started it and open the SSO session.
+- `GET /v1/oidc/auth-requests/{id}`, `POST /v1/oidc/login/password`, `POST /v1/oidc/login/2fa`: Login API for realm-portal's server, authenticated with the portal's client credentials.
+
+Access tokens from the provider are also accepted as `Authorization: Bearer` credentials on gRPC.
 
 ### Storage Service
 
@@ -199,6 +214,24 @@ go run ./cmd/token inspect -token realm_tok_...
 go run ./cmd/token revoke -id <token-uuid>
 ```
 
+## Managing OIDC Clients (`cmd/token`)
+
+```bash
+# Register an app; the secret is printed once
+go run ./cmd/token oidc-client-create -id realm-hq -name "Realm HQ" -redirect https://hq.irvanma.eu.org/api/auth/callback -first-party
+
+# Register the portal itself (its client id must match PORTAL_CLIENT_ID)
+go run ./cmd/token oidc-client-create -id realm-portal -name "Realm Accounts" -redirect https://accounts.irvanma.eu.org/api/auth/callback -first-party
+
+# List, rotate a secret, disable
+go run ./cmd/token oidc-client-list
+go run ./cmd/token oidc-client-rotate-secret -id realm-hq
+go run ./cmd/token oidc-client-disable -id realm-hq
+
+# Start signing ID tokens with a new key (old keys stay published for 24 hours)
+go run ./cmd/token oidc-rotate-key
+```
+
 ---
 
 ## Running with Docker Compose
@@ -223,6 +256,9 @@ docker compose down
 ```bash
 # Run unit and integration tests
 go test ./...
+
+# Include the Postgres-backed RBAC and OIDC tests (point it at a throwaway database)
+REALM_TEST_DATABASE_URL=postgres://postgres:test@localhost:55432/realm?sslmode=disable go test ./...
 
 # Run static analysis
 go vet ./...
