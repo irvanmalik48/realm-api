@@ -523,3 +523,105 @@ func TestOIDCMountedServices(t *testing.T) {
 		t.Fatalf("invalid token: got %v, want Unauthenticated", err)
 	}
 }
+
+// TestOIDCTokensOnRESTAndAbilityPermissions checks that PASETO-protected REST routes accept
+// provider access tokens (including derived upload tokens) and that admin routes are
+// decided by the caller's CASL rules, deny overrides included.
+func TestOIDCTokensOnRESTAndAbilityPermissions(t *testing.T) {
+	e := setupOIDC(t)
+	dave := e.newUser("dave", "CorrectHorse123!", "")
+
+	users := repository.NewUserRepository(e.db)
+	inner, err := auth.NewPasetoService("707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bridged := e.srv.WrapPaseto(inner, users)
+
+	cfg := config.Load()
+	cfg.StorageDir = t.TempDir()
+	app := router.New(cfg, e.db, &router.ServerDeps{OIDC: e.srv, Paseto: bridged})
+
+	browser := newBrowser()
+	verifier, portal := e.authorize(browser, e.appID, nil)
+	_, body := e.portalPost("/v1/oidc/login/password", map[string]string{"auth_request_id": portal.Query().Get("authRequestID"),
+		"identifier": e.username(dave), "password": "CorrectHorse123!"})
+	completion, _ := body["redirect_url"].(string)
+	status, tokens := e.exchange(e.appID, e.appSecret, e.finish(browser, completion), verifier)
+	if status != http.StatusOK {
+		t.Fatalf("exchange: %d", status)
+	}
+
+	call := func(method, path string) int {
+		req := httptest.NewRequest(method, path, nil)
+		req.Header.Set("Authorization", "Bearer "+tokens.AccessToken)
+		req.Header.Set("X-Realm-Request", "1")
+		resp, err := app.Test(req, 10000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if got := call(http.MethodGet, "/v1/auth/me"); got != http.StatusOK {
+		t.Fatalf("/v1/auth/me with an OIDC token: %d", got)
+	}
+
+	// Upload tokens derived from an OIDC call live as long as its SSO session.
+	req := httptest.NewRequest(http.MethodPost, "/v1/auth/upload-token", nil)
+	req.Header.Set("Authorization", "Bearer "+tokens.AccessToken)
+	req.Header.Set("X-Realm-Request", "1")
+	resp, err := app.Test(req, 10000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var upload map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&upload)
+	_ = resp.Body.Close()
+	uploadToken, _ := upload["token"].(string)
+	if resp.StatusCode != http.StatusOK || uploadToken == "" {
+		t.Fatalf("upload token: %d %v", resp.StatusCode, upload)
+	}
+	if _, err := bridged.VerifySession(e.ctx, uploadToken, auth.PurposeUpload); err != nil {
+		t.Fatalf("derived upload token rejected: %v", err)
+	}
+
+	// Admin routes follow CASL: nothing, then a role, then a deny override.
+	if got := call(http.MethodGet, "/v1/users"); got != http.StatusForbidden {
+		t.Fatalf("users:read without rules: %d", got)
+	}
+	var roleID uuid.UUID
+	if err := e.db.Pool.QueryRow(e.ctx, `INSERT INTO authz_roles (key, name, rules) VALUES ($1, 'Directory', '[{"action":"read","subject":"api:users"}]') RETURNING id`,
+		"directory-"+uuid.NewString()[:8]).Scan(&roleID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = e.db.Pool.Exec(context.Background(), `DELETE FROM authz_roles WHERE id = $1`, roleID) })
+	if _, err := e.db.Pool.Exec(e.ctx, `INSERT INTO authz_role_assignments (user_id, role_id, created_by) VALUES ($1, $2, $1)`, dave, roleID); err != nil {
+		t.Fatal(err)
+	}
+	if got := call(http.MethodGet, "/v1/users"); got != http.StatusOK {
+		t.Fatalf("users:read through a role: %d", got)
+	}
+	if got := call(http.MethodPatch, "/v1/users/"+dave.String()); got != http.StatusForbidden {
+		t.Fatalf("users:manage must still be refused: %d", got)
+	}
+	if _, err := e.db.Pool.Exec(e.ctx, `INSERT INTO authz_user_overrides (user_id, effect, rule) VALUES ($1, 'deny', '{"action":"read","subject":"api:users"}')`, dave); err != nil {
+		t.Fatal(err)
+	}
+	if got := call(http.MethodGet, "/v1/users"); got != http.StatusForbidden {
+		t.Fatalf("deny override ignored: %d", got)
+	}
+
+	// Ending the SSO session stops the access token and every token derived from it.
+	logout := url.Values{"client_id": {e.appID}, "post_logout_redirect_uri": {"http://127.0.0.1/bye"}, "id_token_hint": {tokens.IDToken}}
+	mustGet(t, browser, e.issuer+"/oauth2/end_session?"+logout.Encode())
+	if got := call(http.MethodGet, "/v1/auth/me"); got != http.StatusUnauthorized {
+		t.Fatalf("access token survived logout: %d", got)
+	}
+	// Session checks are cached for up to 15 seconds, as for PASETO sessions.
+	bridged.ForgetAllSessions()
+	if _, err := bridged.VerifySession(e.ctx, uploadToken, auth.PurposeUpload); err == nil {
+		t.Fatal("upload token survived logout")
+	}
+}
