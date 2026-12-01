@@ -41,6 +41,10 @@ type Config struct {
 	DiscordWebhookURL      string
 	TelegramBotToken       string
 	TelegramChatID         string
+	OIDCIssuer             string
+	OIDCSecret             string
+	PortalURL              string
+	PortalClientID         string
 	SuperadminEmails       []string
 	MaxUploadSizeMB        int
 	SMTPPort               int
@@ -105,6 +109,13 @@ func Load() *Config {
 		pasetoKey = DefaultDevPASETOKey
 	}
 
+	oidcSecret := getEnv("OIDC_SECRET", "")
+	if env == "production" && getEnv("OIDC_ISSUER", "") != "" {
+		if decoded, err := hex.DecodeString(oidcSecret); err != nil || len(decoded) != 32 {
+			panic("FATAL: OIDC_SECRET must be exactly 64 hex characters (32 random bytes) when OIDC_ISSUER is set in production")
+		}
+	}
+
 	var superadminEmails []string
 	if rawEmails := getEnv("SUPERADMIN_EMAILS", ""); rawEmails != "" {
 		for _, e := range strings.Split(rawEmails, ",") {
@@ -148,7 +159,11 @@ func Load() *Config {
 		S3PublicDomain:    getEnv("S3_PUBLIC_DOMAIN", ""),
 
 		PASETOSymmetricKey: pasetoKey,
-		FrontendURL:        getEnv("FRONTEND_URL", "http://localhost:3000"),
+
+		OIDCIssuer:  strings.TrimRight(getEnv("OIDC_ISSUER", ""), "/"),
+		OIDCSecret:  oidcSecret,
+		PortalURL:   strings.TrimRight(getEnv("PORTAL_URL", "http://localhost:3002"), "/"),
+		FrontendURL: getEnv("FRONTEND_URL", "http://localhost:3000"),
 
 		GoogleClientID:     getEnv("GOOGLE_CLIENT_ID", ""),
 		GoogleClientSecret: getEnv("GOOGLE_CLIENT_SECRET", ""),
