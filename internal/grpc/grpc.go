@@ -149,10 +149,12 @@ func NewServer(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *grpc.S
 		grpc.ChainUnaryInterceptor(
 			interceptors.ErrorUnaryInterceptor(),
 			interceptors.AuthUnaryInterceptor(pasetoSvc, tokenSvc, tokenLimiter),
+			interceptors.PolicyUnaryInterceptor(interceptors.MethodPolicies),
 		),
 		grpc.ChainStreamInterceptor(
 			interceptors.ErrorStreamInterceptor(),
 			interceptors.AuthStreamInterceptor(pasetoSvc, tokenSvc, tokenLimiter),
+			interceptors.PolicyStreamInterceptor(interceptors.MethodPolicies),
 		),
 	)
 
