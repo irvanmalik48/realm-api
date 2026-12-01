@@ -15,6 +15,14 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+// OIDCVerifier checks an access token issued by the OIDC provider and returns its user.
+// It returns ErrTokenRejected for tokens that are not valid provider tokens.
+type OIDCVerifier func(ctx context.Context, raw string) (uuid.UUID, error)
+
+// ErrTokenRejected marks a credential that is simply invalid, as opposed to a failure
+// to check it.
+var ErrTokenRejected = errors.New("token rejected")
+
 type contextKey string
 
 const (
@@ -54,7 +62,7 @@ func RequireUserID(ctx context.Context) (uuid.UUID, error) {
 // authenticate parses credentials (PASETO session or API token) from gRPC metadata and returns an
 // enriched context. Missing or invalid credentials leave the context anonymous; handlers decide whether
 // authentication is required. Failures to check session state fail closed with Unavailable.
-func authenticate(ctx context.Context, pasetoSvc auth.PasetoService, tokenSvc service.TokenService, tokenLimiter *auth.TokenRateLimiter) (context.Context, error) {
+func authenticate(ctx context.Context, pasetoSvc auth.PasetoService, tokenSvc service.TokenService, tokenLimiter *auth.TokenRateLimiter, verifyOIDC OIDCVerifier) (context.Context, error) {
 	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
 		return ctx, nil
@@ -93,6 +101,20 @@ func authenticate(ctx context.Context, pasetoSvc auth.PasetoService, tokenSvc se
 		return ctx, nil
 	}
 
+	// Access token from the OIDC provider (opaque, checked against the database). PASETO
+	// tokens start with their version header, so anything else is tried here first.
+	if verifyOIDC != nil && !strings.HasPrefix(rawToken, "v2.") {
+		uid, err := verifyOIDC(ctx, rawToken)
+		switch {
+		case err == nil:
+			return context.WithValue(ctx, userIDKey, uid), nil
+		case errors.Is(err, ErrTokenRejected):
+			return ctx, nil
+		default:
+			return ctx, status.Error(codes.Unavailable, "Authentication service temporarily unavailable")
+		}
+	}
+
 	// PASETO user session token: must be an "auth" token whose server-side session is still live
 	if pasetoSvc != nil {
 		claims, err := pasetoSvc.VerifySession(ctx, rawToken, auth.PurposeAuth)
@@ -114,14 +136,14 @@ func authenticate(ctx context.Context, pasetoSvc auth.PasetoService, tokenSvc se
 }
 
 // AuthUnaryInterceptor parses authorization credentials (PASETO or API Token) from gRPC metadata.
-func AuthUnaryInterceptor(pasetoSvc auth.PasetoService, tokenSvc service.TokenService, tokenLimiter *auth.TokenRateLimiter) grpc.UnaryServerInterceptor {
+func AuthUnaryInterceptor(pasetoSvc auth.PasetoService, tokenSvc service.TokenService, tokenLimiter *auth.TokenRateLimiter, verifyOIDC OIDCVerifier) grpc.UnaryServerInterceptor {
 	return func(
 		ctx context.Context,
 		req interface{},
 		info *grpc.UnaryServerInfo,
 		handler grpc.UnaryHandler,
 	) (interface{}, error) {
-		authCtx, err := authenticate(ctx, pasetoSvc, tokenSvc, tokenLimiter)
+		authCtx, err := authenticate(ctx, pasetoSvc, tokenSvc, tokenLimiter, verifyOIDC)
 		if err != nil {
 			return nil, err
 		}
@@ -139,14 +161,14 @@ func (s *authenticatedStream) Context() context.Context {
 }
 
 // AuthStreamInterceptor applies the same credential parsing to streaming RPCs.
-func AuthStreamInterceptor(pasetoSvc auth.PasetoService, tokenSvc service.TokenService, tokenLimiter *auth.TokenRateLimiter) grpc.StreamServerInterceptor {
+func AuthStreamInterceptor(pasetoSvc auth.PasetoService, tokenSvc service.TokenService, tokenLimiter *auth.TokenRateLimiter, verifyOIDC OIDCVerifier) grpc.StreamServerInterceptor {
 	return func(
 		srv interface{},
 		ss grpc.ServerStream,
 		info *grpc.StreamServerInfo,
 		handler grpc.StreamHandler,
 	) error {
-		authCtx, err := authenticate(ss.Context(), pasetoSvc, tokenSvc, tokenLimiter)
+		authCtx, err := authenticate(ss.Context(), pasetoSvc, tokenSvc, tokenLimiter, verifyOIDC)
 		if err != nil {
 			return err
 		}
