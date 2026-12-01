@@ -54,3 +54,12 @@ func (s *authzService) ValidateRules(rules []authz.Rule) error {
 	_, err = authz.NewAbility(interpolated)
 	return err
 }
+
+// AbilityBackedAdminRepository returns base with permission checks answered by each
+// user's realm-wide CASL rules (see repository.NewAbilityAdminRepository).
+func AbilityBackedAdminRepository(base repository.AdminRepository, svc AuthzService) repository.AdminRepository {
+	return repository.NewAbilityAdminRepository(base, func(ctx context.Context, userID uuid.UUID) (*authz.Ability, error) {
+		ability, _, err := svc.Ability(ctx, userID, "")
+		return ability, err
+	})
+}
