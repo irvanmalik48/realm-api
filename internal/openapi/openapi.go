@@ -18,12 +18,13 @@ var (
 )
 
 func init() {
-	var body interface{}
-	if err := yaml.Unmarshal(SpecYAML, &body); err != nil {
+	// Decode into a concrete map type: the spec root is always a mapping.
+	var spec map[string]interface{}
+	if err := yaml.Unmarshal(SpecYAML, &spec); err != nil {
 		panic(fmt.Sprintf("failed to parse embedded openapi.yaml: %v", err))
 	}
 
-	body = cleanupYAMLMap(body)
+	body := cleanupYAMLMap(spec)
 
 	jsonBytes, err := json.MarshalIndent(body, "", "  ")
 	if err != nil {
