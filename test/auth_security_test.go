@@ -170,13 +170,21 @@ func TestSecurity_TokenPurposeIsEnforced(t *testing.T) {
 	env := newSecurityEnv(t)
 	reg := env.register(t, "purpose@example.com", "purposeuser")
 	user := env.repo.usersByID[reg.User.ID]
+	if user == nil {
+		t.Fatal("registered user missing from mock repository")
+		return
+	}
 
 	challenge, _ := env.paseto.Generate2FATempToken(user, time.Minute)
 	if r := env.do(t, bearer(http.MethodGet, "/v1/auth/me", challenge, nil)); r.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("2fa challenge token must not authenticate, got %d", r.StatusCode)
 	}
 
-	claims, _ := env.paseto.VerifySession(context.Background(), reg.Token)
+	claims, err := env.paseto.VerifySession(context.Background(), reg.Token)
+	if err != nil || claims == nil {
+		t.Fatalf("verify session: %v", err)
+		return
+	}
 	upload, _ := env.paseto.GenerateDerivedToken(user, auth.PurposeUpload, claims.Session(), "", time.Minute)
 	if r := env.do(t, bearer(http.MethodGet, "/v1/auth/me", upload, nil)); r.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("upload token must not authenticate general endpoints, got %d", r.StatusCode)
@@ -335,6 +343,10 @@ func TestSecurity_LegacyTokenWithoutSessionRejected(t *testing.T) {
 	env := newSecurityEnv(t)
 	reg := env.register(t, "legacy@example.com", "legacyuser")
 	user := env.repo.usersByID[reg.User.ID]
+	if user == nil {
+		t.Fatal("registered user missing from mock repository")
+		return
+	}
 
 	// A token minted without a stored session (e.g. before this change) cannot be revoked, so it is refused
 	orphan, _ := env.paseto.GenerateToken(user, time.Hour)
