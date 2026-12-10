@@ -380,6 +380,16 @@ func TestOIDCAuthorizationCodeFlow(t *testing.T) {
 	if status != http.StatusOK || rotated.RefreshToken == "" || rotated.RefreshToken == tokens.RefreshToken {
 		t.Fatalf("refresh: %d %+v", status, rotated)
 	}
+	// A second refresh right away (parallel requests from one browser) still works.
+	status, parallel := e.token(e.appID, e.appSecret, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokens.RefreshToken}})
+	if status != http.StatusOK || parallel.RefreshToken == "" || parallel.RefreshToken == rotated.RefreshToken {
+		t.Fatalf("refresh within the reuse grace: %d %+v", status, parallel)
+	}
+	// Once the grace has passed, reusing it is theft.
+	if _, err := e.db.Pool.Exec(e.ctx,
+		`UPDATE oidc_refresh_tokens SET used_at = NOW() - INTERVAL '1 minute' WHERE used_at IS NOT NULL`); err != nil {
+		t.Fatal(err)
+	}
 	if status, _ := e.token(e.appID, e.appSecret, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokens.RefreshToken}}); status == http.StatusOK {
 		t.Fatal("a used refresh token was accepted again")
 	}
