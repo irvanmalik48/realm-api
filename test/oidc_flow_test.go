@@ -94,7 +94,7 @@ func setupOIDC(t *testing.T) *oidcEnv {
 	portalID := "portal-" + suffix
 
 	srv, err := oidc.New(ctx, &oidc.Options{
-		Issuer: issuer, Secret: testOIDCSecret, PortalURL: "http://portal.test", PortalClientID: portalID,
+		Issuer: issuer, Secret: testOIDCSecret, PortalURL: "http://portal.test", PortalClientID: portalID, UpstreamProviders: []string{"google", "github"},
 	}, db, users, service.NewAuthService(users, paseto))
 	if err != nil {
 		t.Fatal(err)
@@ -623,5 +623,80 @@ func TestOIDCTokensOnRESTAndAbilityPermissions(t *testing.T) {
 	bridged.ForgetAllSessions()
 	if _, err := bridged.VerifySession(e.ctx, uploadToken, auth.PurposeUpload); err == nil {
 		t.Fatal("upload token survived logout")
+	}
+}
+
+// TestOIDCUpstreamProviders covers Google/GitHub logins handed over to a sign-in request:
+// they finish without a password, still owe the account's second factor, and only work
+// in the browser that started the request.
+func TestOIDCUpstreamProviders(t *testing.T) {
+	e := setupOIDC(t)
+	users := repository.NewUserRepository(e.db)
+	key, err := totp.Generate(totp.GenerateOpts{Issuer: "realm-test", AccountName: "frank"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	erin := e.newUser("erin", "CorrectHorse123!", "")
+	frank := e.newUser("frank", "CorrectHorse123!", key.Secret())
+
+	browser := newBrowser()
+	verifier, portal := e.authorize(browser, e.appID, nil)
+	reqID := portal.Query().Get("authRequestID")
+	erinUser, err := users.GetByID(e.ctx, erin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.srv.UpstreamLoginRedirect(e.ctx, reqID, erinUser, "myspace"); err == nil {
+		t.Fatal("an unknown provider was accepted")
+	}
+	next, err := e.srv.UpstreamLoginRedirect(e.ctx, reqID, erinUser, "google")
+	if err != nil || !strings.Contains(next, "/oidc/login/complete?") {
+		t.Fatalf("google login without 2FA: %q %v", next, err)
+	}
+	if r := mustGet(t, newBrowser(), next); r.StatusCode != http.StatusBadRequest {
+		t.Fatalf("provider completion redeemed in a foreign browser: %d", r.StatusCode)
+	}
+	status, tokens := e.exchange(e.appID, e.appSecret, e.finish(browser, next), verifier)
+	if status != http.StatusOK {
+		t.Fatalf("exchange: %d", status)
+	}
+	amr, _ := e.idClaims(tokens.IDToken)["amr"].([]any)
+	if !slices.Contains(amr, any("google")) || slices.Contains(amr, any("pwd")) {
+		t.Fatalf("unexpected amr for a Google login: %v", amr)
+	}
+
+	// An account with 2FA continues at the portal's code step.
+	browser = newBrowser()
+	verifier, portal = e.authorize(browser, e.appID, nil)
+	reqID = portal.Query().Get("authRequestID")
+	frankUser, err := users.GetByID(e.ctx, frank)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err = e.srv.UpstreamLoginRedirect(e.ctx, reqID, frankUser, "github")
+	if err != nil {
+		t.Fatal(err)
+	}
+	step, _ := url.Parse(next)
+	if step.Host != "portal.test" || step.Query().Get("step") != "2fa" {
+		t.Fatalf("2FA account was not sent to the code step: %s", next)
+	}
+	otp, err := totp.GenerateCode(key.Secret(), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, body := e.portalPost("/v1/oidc/login/2fa", map[string]string{"auth_request_id": reqID, "code": otp})
+	if code != http.StatusOK || body["status"] != "complete" {
+		t.Fatalf("2FA after GitHub: %d %v", code, body)
+	}
+	completion, _ := body["redirect_url"].(string)
+	status, tokens = e.exchange(e.appID, e.appSecret, e.finish(browser, completion), verifier)
+	if status != http.StatusOK {
+		t.Fatalf("exchange: %d", status)
+	}
+	claims := e.idClaims(tokens.IDToken)
+	amr, _ = claims["amr"].([]any)
+	if claims["acr"] != "mfa" || !slices.Contains(amr, any("github")) || !slices.Contains(amr, any("otp")) {
+		t.Fatalf("expected GitHub plus OTP, got %v", claims)
 	}
 }
