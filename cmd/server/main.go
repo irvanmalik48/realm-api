@@ -154,13 +154,21 @@ func run() error {
 			return errors.New("OIDC_ISSUER is set but no database is available")
 		}
 		userRepo := repository.NewUserRepository(db)
+		var providers []string
+		if cfg.GoogleClientID != "" && cfg.GoogleClientSecret != "" {
+			providers = append(providers, "google")
+		}
+		if cfg.GitHubClientID != "" && cfg.GitHubClientSecret != "" {
+			providers = append(providers, "github")
+		}
 		oidcCtx, oidcCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		oidcServer, err = oidc.New(oidcCtx, &oidc.Options{
-			Issuer:         cfg.OIDCIssuer,
-			Secret:         cfg.OIDCSecret,
-			PortalURL:      cfg.PortalURL,
-			PortalClientID: cfg.PortalClientID,
-			Limiter:        tokenLimiter,
+			Issuer:            cfg.OIDCIssuer,
+			Secret:            cfg.OIDCSecret,
+			PortalURL:         cfg.PortalURL,
+			PortalClientID:    cfg.PortalClientID,
+			UpstreamProviders: providers,
+			Limiter:           tokenLimiter,
 		}, db, userRepo, service.NewAuthService(userRepo, pasetoSvc))
 		oidcCancel()
 		if err != nil {
