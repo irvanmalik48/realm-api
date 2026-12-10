@@ -297,9 +297,18 @@ func (s *Storage) CreateAccessAndRefreshTokens(ctx context.Context, request op.T
 			WHERE token_hash = $1 AND client_id = $2 AND used_at IS NULL AND revoked_at IS NULL AND expires_at > NOW()
 			RETURNING family_id`, s.hash(currentRefreshToken), g.clientID).Scan(&familyID)
 		if errors.Is(err, pgx.ErrNoRows) {
-			_ = tx.Rollback(ctx)
-			s.revokeFamilyOf(ctx, currentRefreshToken)
-			return "", "", time.Time{}, oidc.ErrInvalidGrant().WithParent(errRefreshReused)
+			// Already rotated: a concurrent refresh moments ago continues the family,
+			// anything later is treated as theft.
+			err = tx.QueryRow(ctx, `
+				SELECT family_id FROM oidc_refresh_tokens
+				WHERE token_hash = $1 AND client_id = $2 AND revoked_at IS NULL AND expires_at > NOW()
+				  AND used_at > NOW() - make_interval(secs => $3)`,
+				s.hash(currentRefreshToken), g.clientID, refreshReuseGrace.Seconds()).Scan(&familyID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				_ = tx.Rollback(ctx)
+				s.revokeFamilyOf(ctx, currentRefreshToken)
+				return "", "", time.Time{}, oidc.ErrInvalidGrant().WithParent(errRefreshReused)
+			}
 		}
 		if err != nil {
 			return "", "", time.Time{}, err
@@ -360,7 +369,7 @@ func (s *Storage) TokenRequestByRefreshToken(ctx context.Context, refreshToken s
 	if err != nil {
 		return nil, err
 	}
-	if usedAt != nil {
+	if usedAt != nil && time.Since(*usedAt) > refreshReuseGrace {
 		s.revokeFamilyOf(ctx, refreshToken)
 		return nil, errRefreshReused
 	}
