@@ -13,6 +13,8 @@ The core backend service for the Realm platform. It handles user authentication,
 - Encrypted Pastes: Secure paste storage with client and server AES-GCM encryption and Argon2id key derivation.
 - Analytics & Telemetry: Privacy-focused page view tracking with site filtering, country code resolution via geo headers, and real-time hardware telemetry (CPU load, core clock frequencies, memory, and database connection pool health).
 - Contact Notifications: Contact form processing with honeypot bot defense and optional notification dispatches to Discord, Telegram, or SMTP email.
+- Single Sign-On: OpenID Connect provider for every Realm app (authorization code + PKCE, Ed25519-signed ID tokens, rotating refresh tokens, SSO sessions), with password, Google and GitHub sign-in and 2FA enforced on every path. realm-portal renders the sign-in screens.
+- Layered Permissions (CASL): Roles, scoped and expiring grants, and per-user overrides compiled into CASL rules that gate every REST and gRPC admin route, administered through an audited API.
 - Programmatic API Tokens: Built-in command-line tool (`cmd/token`) to generate, inspect, and revoke access tokens with custom scopes and per-token rate limits.
 - Interactive API Documentation: Interactive documentation available in the browser at `/docs`, with OpenAPI schemas in YAML and JSON formats.
 
@@ -141,11 +143,13 @@ Enabled when `OIDC_ISSUER` is set. Only the authorization code flow with S256 PK
 - `GET /oidc/login`, `GET /oidc/login/complete`: Browser steps that bind a sign-in to the browser that started it and open the SSO session.
 - `GET /v1/oidc/auth-requests/{id}`, `POST /v1/oidc/login/password`, `POST /v1/oidc/login/2fa`: Login API for realm-portal's server, authenticated with the portal's client credentials.
 
-Access tokens from the provider are also accepted as `Authorization: Bearer` credentials on gRPC.
+Google and GitHub sign-in (when their credentials are configured) is offered on the portal's sign-in page through `GET /v1/auth/{google,github}?oidc=<request id>`, reusing the existing callback URLs; accounts with 2FA still enter their code afterwards.
+
+Access tokens from the provider are also accepted as `Authorization: Bearer` credentials on gRPC and on every REST route that accepts a PASETO session.
 
 ### Permissions (CASL)
 
-Permissions are CASL raw rules held in roles (`authz_roles`), granted through assignments (optionally scoped and expiring) and per-user allow/deny overrides, then compiled in that order with guardrails last. The admin API below needs an OIDC access token and checks every call against the caller's own rules for the portal client (`portal:Role`, `portal:User`, `portal:RoleAssignment`, `portal:UserOverride`, `portal:AuditLog`). Every change is recorded in `authz_audit`.
+Permissions are CASL raw rules held in roles (`authz_roles`), granted through assignments (optionally scoped and expiring) and per-user allow/deny overrides, then compiled in that order with guardrails last. REST and gRPC admin routes check these rules: a legacy scope such as `posts:write` means the action `write` on `api:posts`, and the legacy `admin_users` list is mirrored into `legacy:*` roles. The admin API below needs an OIDC access token and checks every call against the caller's own rules for the portal client (`portal:Role`, `portal:User`, `portal:RoleAssignment`, `portal:UserOverride`, `portal:AuditLog`). Every change is recorded in `authz_audit`.
 
 - `GET /v1/authz/ability?client_id=`: The caller's compiled rules for an app, for UI gating.
 - `POST /v1/authz/simulate`: Whether a user may perform an action, with the deciding rule.
@@ -229,11 +233,12 @@ go run ./cmd/token revoke -id <token-uuid>
 ## Managing OIDC Clients (`cmd/token`)
 
 ```bash
-# Register an app; the secret is printed once
-go run ./cmd/token oidc-client-create -id realm-hq -name "Realm HQ" -redirect https://hq.irvanma.eu.org/api/auth/callback -first-party
+# Register the portal itself (its client id must match PORTAL_CLIENT_ID); the secret is printed once
+go run ./cmd/token oidc-client-create -id realm-portal -name "Realm Accounts" -redirect https://accounts.irvanma.eu.org/auth/callback -post-logout-redirect https://accounts.irvanma.eu.org/signed-out -first-party
 
-# Register the portal itself (its client id must match PORTAL_CLIENT_ID)
-go run ./cmd/token oidc-client-create -id realm-portal -name "Realm Accounts" -redirect https://accounts.irvanma.eu.org/api/auth/callback -first-party
+# Register the apps
+go run ./cmd/token oidc-client-create -id realm-hq -name "Realm HQ" -redirect https://hq.irvanma.eu.org/auth/callback -post-logout-redirect https://hq.irvanma.eu.org/auth/signed-out -first-party
+go run ./cmd/token oidc-client-create -id realm-personal-site -name "Realm" -redirect https://irvanma.eu.org/auth/callback -post-logout-redirect https://irvanma.eu.org/ -first-party
 
 # List, rotate a secret, disable
 go run ./cmd/token oidc-client-list
@@ -243,6 +248,8 @@ go run ./cmd/token oidc-client-disable -id realm-hq
 # Start signing ID tokens with a new key (old keys stay published for 24 hours)
 go run ./cmd/token oidc-rotate-key
 ```
+
+Add `-require-mfa` to a client that should only accept users who completed 2FA, and `-dev` to allow `http://` redirect URIs for local development.
 
 ---
 
@@ -259,6 +266,16 @@ docker compose logs -f
 
 # Stop containers
 docker compose down
+```
+
+Settings come from the `.env` file next to `docker-compose.yml`; the `api` service loads it, so `OIDC_ISSUER`, `OIDC_SECRET`, `PORTAL_URL` and `PORTAL_CLIENT_ID` only need adding there. After changing it or pulling new code, run `docker compose up -d --build api`.
+
+The image also contains the token CLI, which reaches the database from inside the container:
+
+```bash
+docker compose exec api /app/token oidc-client-list
+docker compose exec api /app/token oidc-client-create -id realm-hq -name "Realm HQ" \
+  -redirect https://hq.irvanma.eu.org/auth/callback -post-logout-redirect https://hq.irvanma.eu.org/auth/signed-out -first-party
 ```
 
 ---
