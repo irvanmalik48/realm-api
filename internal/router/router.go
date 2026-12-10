@@ -173,6 +173,10 @@ func New(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *fiber.App {
 	if adminRepo != nil {
 		authHdlr.SetAdminRepo(adminRepo)
 	}
+	if len(deps) > 0 && deps[0] != nil && deps[0].OIDC != nil {
+		// Google and GitHub logins started from realm-portal finish single sign-on requests
+		authHdlr.SetSSO(deps[0].OIDC)
+	}
 	reactionHdlr := handler.NewReactionHandler(cfg, reactionSvc)
 	commentHdlr := handler.NewCommentHandler(cfg, commentSvc)
 	postRepo := repository.NewPostRepository(db)
