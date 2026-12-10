@@ -33,19 +33,22 @@ type Options struct {
 	Secret         string
 	PortalURL      string
 	PortalClientID string
+	// UpstreamProviders lists the identity providers (google, github) offered at sign-in.
+	UpstreamProviders []string
 }
 
 // Server is the OpenID Connect provider plus the login endpoints the portal drives.
 type Server struct {
-	provider       *op.Provider
-	storage        *Storage
-	keys           *keyStore
-	auth           service.AuthService
-	limiter        *auth.TokenRateLimiter
-	issuer         string
-	portalURL      string
-	portalClientID string
-	secureCookies  bool
+	provider          *op.Provider
+	storage           *Storage
+	keys              *keyStore
+	auth              service.AuthService
+	limiter           *auth.TokenRateLimiter
+	issuer            string
+	portalURL         string
+	portalClientID    string
+	upstreamProviders []string
+	secureCookies     bool
 }
 
 // ErrInvalidAccessToken reports an access token that is malformed, unknown, expired or revoked.
@@ -73,12 +76,13 @@ func New(ctx context.Context, opts *Options, db *database.DB, users repository.U
 	}
 
 	s := &Server{
-		auth:           authSvc,
-		limiter:        limiter,
-		issuer:         strings.TrimRight(opts.Issuer, "/"),
-		portalURL:      strings.TrimRight(opts.PortalURL, "/"),
-		portalClientID: opts.PortalClientID,
-		secureCookies:  issuerURL.Scheme == "https",
+		auth:              authSvc,
+		limiter:           limiter,
+		issuer:            strings.TrimRight(opts.Issuer, "/"),
+		portalURL:         strings.TrimRight(opts.PortalURL, "/"),
+		portalClientID:    opts.PortalClientID,
+		upstreamProviders: opts.UpstreamProviders,
+		secureCookies:     issuerURL.Scheme == "https",
 	}
 	s.keys = newKeyStore(db, secrets)
 	s.storage = newStorage(db, users, s.keys, secrets, func(id string) string {
