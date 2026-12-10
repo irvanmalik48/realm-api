@@ -10,6 +10,8 @@ OpenAPI 3.2.0 compliant specification and route documentation for Realm API.
 - [Base URLs](#base-urls)
 - [Authentication & Token Management](#authentication--token-management)
 - [User Authentication & OIDC (PASETO)](#user-authentication--oidc-paseto)
+- [Single Sign-On (OpenID Connect Provider)](#single-sign-on-openid-connect-provider)
+- [Permissions (CASL)](#permissions-casl)
 - [Error Format](#error-format)
 - [Endpoints](#endpoints)
   - [Health & Status](#health--status)
@@ -61,6 +63,8 @@ User sessions utilize **PASETO v2.local** (Platform-Agnostic Security Tokens wit
 | **Bearer Token** | `Authorization: Bearer v2.local.<payload>` | Standard PASETO bearer token |
 | **Auth Header** | `X-Auth-Token: v2.local.<payload>` | Custom auth header |
 | **Cookie** | `Cookie: realm_auth_token=v2.local...` | Secure httpOnly cookie |
+
+When the OpenID Connect provider is enabled, every route that accepts a PASETO session also accepts an access token issued by `/oauth2/token`, in the same `Authorization: Bearer` header. Upload and link tokens derived from such a call live as long as the caller's single sign-on session.
 
 ### Token Claims Structure
 
@@ -396,6 +400,16 @@ Initiates Google OIDC flow and handles authorization callback, automatically fin
 
 #### `GET /v1/auth/github` & `GET /v1/auth/github/callback`
 Initiates GitHub OAuth2 flow and handles authorization callback, automatically finding or provisioning user accounts and returning a PASETO session token to the frontend.
+
+Query parameters accepted by both start endpoints:
+
+| Parameter | Description |
+|---|---|
+| `oidc` | Id of a single sign-on request. The callback then finishes that request instead of issuing a PASETO session; accounts with 2FA continue at realm-portal's code step. realm-portal builds these links. |
+| `link` | Ticket from `POST /v1/auth/oauth/link-ticket`, to connect the provider to the signed-in account. |
+| `nonce` | Browser-held value that binds the legacy exchange code to the browser that started the flow. |
+
+The callback URLs are the same in every mode, so the redirect URIs registered with Google and GitHub do not change.
 
 ---
 
@@ -739,6 +753,63 @@ Returns raw plaintext with `Content-Type: text/plain; charset=utf-8` and `X-Cont
 
 ### `DELETE /v1/pastes/:slug`
 Deletes a paste by slug. Requires `PasetoAuth` or `ApiTokenAuth` / `ApiTokenHeader` with `pastes:delete` scope.
+
+---
+
+## Single Sign-On (OpenID Connect Provider)
+
+Enabled when `OIDC_ISSUER` is set (with `OIDC_SECRET`, `PORTAL_URL` and `PORTAL_CLIENT_ID`). realm-api is the provider; realm-portal renders the sign-in screens; every Realm app is a client registered with `cmd/token oidc-client-create`.
+
+- **Flow:** authorization code only, `code_challenge_method=S256` required. Pass `acr_values=mfa` (or register the client with `-require-mfa`) to demand a second factor.
+- **Tokens:** ID tokens are JWTs signed with Ed25519 (`EdDSA`). Access tokens are opaque and checked against the database, so revocation is immediate. Refresh tokens rotate on every use; reusing one revokes the whole chain.
+- **Sessions:** a sign-in opens an SSO session at realm-api, so other apps sign in without asking again. `end_session` ends this browser's session and every token issued in it.
+- **Safety:** each sign-in request is bound to the browser that started it, Google/GitHub logins still require the account's second factor, and the login API only accepts the portal's own client credentials.
+
+| Endpoint | Description |
+|---|---|
+| `GET /.well-known/openid-configuration` | Discovery document |
+| `GET /oauth2/authorize` | Start a sign-in |
+| `POST /oauth2/token` | Exchange a code or refresh token (client Basic auth) |
+| `GET /oauth2/userinfo` | Claims for the access token's scopes |
+| `POST /oauth2/introspect` | Token introspection (RFC 7662) |
+| `POST /oauth2/revoke` | Token revocation (RFC 7009) |
+| `GET /oauth2/end_session` | Sign out (RP-initiated logout) |
+| `GET /oauth2/keys` | JWKS for verifying ID tokens |
+| `GET /oidc/login`, `GET /oidc/login/complete` | Browser steps that bind and finish a sign-in |
+| `GET /v1/oidc/auth-requests/{id}` | Sign-in request details for the portal (portal client only) |
+| `POST /v1/oidc/login/password` | Password step (portal client only) |
+| `POST /v1/oidc/login/2fa` | Second-factor step after any first factor (portal client only) |
+
+Manage clients and keys from the server (`/app/token` in the Docker image):
+
+```bash
+token oidc-client-create -id realm-hq -name "Realm HQ" -redirect https://hq.irvanma.eu.org/auth/callback \
+  -post-logout-redirect https://hq.irvanma.eu.org/auth/signed-out -first-party
+token oidc-client-list
+token oidc-client-rotate-secret -id realm-hq
+token oidc-client-disable -id realm-hq
+token oidc-rotate-key
+```
+
+---
+
+## Permissions (CASL)
+
+Permissions are [CASL](https://casl.js.org) raw rules (`action`, `subject`, `fields`, `conditions`, `inverted`). They are compiled per user and app in this order, later entries winning: realm-wide roles, app roles, scoped role grants, per-user allow overrides, per-user deny overrides, then fixed guardrails (nobody changes their own access; only superadmins grant superadmin). Supported condition operators are `$eq $ne $in $nin $all $gt $gte $lt $lte $exists $size $elemMatch`, and `${user.id}` is replaced with the user's id.
+
+REST and gRPC admin checks use these rules. Legacy scopes map to API subjects: `posts:write` is `write` on `api:posts`, `posts:*` is `manage` on `api:posts`, and `*` is `manage` on `all`. The legacy `admin_users` list is mirrored into `legacy:*` roles, so existing admins keep their access. API tokens keep their scopes.
+
+The admin API needs an OIDC access token and checks each call against the caller's own rules for the portal client (`portal:Role`, `portal:User`, `portal:RoleAssignment`, `portal:UserOverride`, `portal:AuditLog`). Every change is written to the audit log.
+
+| Endpoint | Description |
+|---|---|
+| `GET /v1/authz/ability?client_id=` | The caller's compiled rules for an app (UI gating) |
+| `POST /v1/authz/simulate` | Whether a user may do something, with the deciding rule |
+| `GET`/`POST /v1/authz/roles`, `PUT`/`DELETE /v1/authz/roles/{id}` | Manage roles (system roles are read-only) |
+| `GET /v1/authz/users`, `GET /v1/authz/users/{id}` | Find users; view their roles and overrides |
+| `POST /v1/authz/assignments`, `DELETE /v1/authz/assignments/{id}` | Grant (optionally scoped and expiring) or revoke a role |
+| `POST /v1/authz/overrides`, `DELETE /v1/authz/overrides/{id}` | Allow or deny one rule for one user |
+| `GET /v1/authz/audit` | Recent permission changes |
 
 ---
 
