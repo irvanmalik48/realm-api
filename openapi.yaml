@@ -49,6 +49,12 @@ tags:
   - name: Pastebin
     summary: Encrypted Pastebin Service
     description: Text snippet sharing with 7-letter slugs, optional TTL expiration, and Argon2id + XChaCha20-Poly1305 authenticated password encryption.
+  - name: Single Sign-On
+    summary: OpenID Connect provider
+    description: Authorization code flow with S256 PKCE for every Realm app, single sign-on sessions, and the login steps realm-portal drives. Enabled when OIDC_ISSUER is set.
+  - name: Permissions
+    summary: CASL roles, assignments and overrides
+    description: Layered RBAC administration for realm-portal. Every call is checked against the caller's own CASL rules for the portal client.
 
 paths:
   /:
@@ -450,6 +456,23 @@ paths:
       operationId: googleLogin
       tags:
         - Authentication
+      parameters:
+        - name: oidc
+          in: query
+          description: Id of a single sign-on request (from realm-portal). The login then finishes that request, and accounts with 2FA continue at the portal's code step.
+          schema:
+            type: string
+            format: uuid
+        - name: link
+          in: query
+          description: Link ticket from /v1/auth/oauth/link-ticket, to connect the provider to the signed-in account instead of signing in
+          schema:
+            type: string
+        - name: nonce
+          in: query
+          description: Browser-held value that binds the legacy exchange code to this browser
+          schema:
+            type: string
       responses:
         '307':
           description: Temporary redirect to Google OAuth consent screen
@@ -481,6 +504,23 @@ paths:
       operationId: githubLogin
       tags:
         - Authentication
+      parameters:
+        - name: oidc
+          in: query
+          description: Id of a single sign-on request (from realm-portal). The login then finishes that request, and accounts with 2FA continue at the portal's code step.
+          schema:
+            type: string
+            format: uuid
+        - name: link
+          in: query
+          description: Link ticket from /v1/auth/oauth/link-ticket, to connect the provider to the signed-in account instead of signing in
+          schema:
+            type: string
+        - name: nonce
+          in: query
+          description: Browser-held value that binds the legacy exchange code to this browser
+          schema:
+            type: string
       responses:
         '307':
           description: Temporary redirect to GitHub OAuth consent screen
@@ -1687,6 +1727,622 @@ paths:
                 type: string
                 example: Failed to retrieve paste content
 
+  /.well-known/openid-configuration:
+    get:
+      summary: OpenID Connect discovery document
+      description: Available when the server runs with OIDC_ISSUER set. Lists the protocol endpoints, the S256 PKCE method and the EdDSA ID token signing algorithm.
+      operationId: getOpenIDConfiguration
+      tags:
+        - Single Sign-On
+      responses:
+        '200':
+          description: Discovery document (OpenID Connect Discovery 1.0)
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+
+  /oauth2/authorize:
+    get:
+      summary: Start a sign-in (authorization code flow)
+      description: Only response_type=code with code_challenge_method=S256 is accepted. The browser is redirected to /oidc/login, then to realm-portal when no SSO session can be reused.
+      operationId: oidcAuthorize
+      tags:
+        - Single Sign-On
+      parameters:
+        - { name: client_id, in: query, required: true, schema: { type: string } }
+        - { name: redirect_uri, in: query, required: true, schema: { type: string, format: uri } }
+        - { name: response_type, in: query, required: true, schema: { type: string, enum: [code] } }
+        - { name: scope, in: query, required: true, schema: { type: string, example: openid profile email offline_access } }
+        - { name: state, in: query, required: true, schema: { type: string } }
+        - { name: nonce, in: query, schema: { type: string } }
+        - { name: code_challenge, in: query, required: true, schema: { type: string } }
+        - { name: code_challenge_method, in: query, required: true, schema: { type: string, enum: [S256] } }
+        - { name: prompt, in: query, schema: { type: string, enum: [none, login, select_account] } }
+        - { name: max_age, in: query, schema: { type: integer, minimum: 0 } }
+        - { name: acr_values, in: query, description: Pass `mfa` to require a second factor., schema: { type: string } }
+        - { name: login_hint, in: query, schema: { type: string } }
+      responses:
+        '302':
+          description: Redirect to the login step, or back to the client with an error
+
+  /oauth2/token:
+    post:
+      summary: Exchange an authorization code or refresh token
+      description: Refresh tokens rotate on every use; presenting a used refresh token revokes the whole chain issued from that sign-in.
+      operationId: oidcToken
+      tags:
+        - Single Sign-On
+      security:
+        - OIDCClientBasic: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [grant_type]
+              properties:
+                grant_type:
+                  type: string
+                  enum: [authorization_code, refresh_token]
+                code:
+                  type: string
+                redirect_uri:
+                  type: string
+                code_verifier:
+                  type: string
+                refresh_token:
+                  type: string
+      responses:
+        '200':
+          description: Tokens
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OIDCTokenResponse'
+        '400':
+          description: invalid_grant, invalid_request and other OAuth errors
+
+  /oauth2/userinfo:
+    get:
+      summary: Claims about the signed-in user
+      operationId: oidcUserinfo
+      tags:
+        - Single Sign-On
+      security:
+        - OIDCAccessToken: []
+      responses:
+        '200':
+          description: Standard claims for the scopes the token carries (sub, name, preferred_username, picture, email, email_verified)
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          description: Token missing, expired or revoked
+
+  /oauth2/introspect:
+    post:
+      summary: Introspect an access token (RFC 7662)
+      operationId: oidcIntrospect
+      tags:
+        - Single Sign-On
+      security:
+        - OIDCClientBasic: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+      responses:
+        '200':
+          description: Introspection result; `active` is false for unknown, expired or revoked tokens
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+
+  /oauth2/revoke:
+    post:
+      summary: Revoke a token (RFC 7009)
+      description: Revoking a refresh token revokes its whole chain and the access tokens issued from it.
+      operationId: oidcRevoke
+      tags:
+        - Single Sign-On
+      security:
+        - OIDCClientBasic: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+                token_type_hint:
+                  type: string
+                  enum: [access_token, refresh_token]
+      responses:
+        '200':
+          description: Revoked, or the token was unknown
+
+  /oauth2/end_session:
+    get:
+      summary: Sign out (RP-initiated logout)
+      description: Ends this browser's SSO session and revokes every token issued in it, in every app.
+      operationId: oidcEndSession
+      tags:
+        - Single Sign-On
+      parameters:
+        - { name: id_token_hint, in: query, schema: { type: string } }
+        - { name: client_id, in: query, schema: { type: string } }
+        - { name: post_logout_redirect_uri, in: query, schema: { type: string, format: uri } }
+        - { name: state, in: query, schema: { type: string } }
+      responses:
+        '302':
+          description: Redirect to the registered post-logout URI
+
+  /oauth2/keys:
+    get:
+      summary: JSON Web Key Set for verifying ID tokens
+      description: Ed25519 (EdDSA) keys; a rotated-out key stays published for 24 hours.
+      operationId: oidcKeys
+      tags:
+        - Single Sign-On
+      responses:
+        '200':
+          description: JWKS
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  keys:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+
+  /oidc/login:
+    get:
+      summary: Login step for a sign-in request (browser)
+      description: The provider's login URL. Binds the request to this browser with a cookie, finishes it straight away from a usable SSO session, answers prompt=none with login_required, or sends the browser to realm-portal.
+      operationId: oidcLoginEntry
+      tags:
+        - Single Sign-On
+      parameters:
+        - { name: authRequestID, in: query, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '302':
+          description: Redirect to the callback, the client (with an error) or realm-portal
+        '400':
+          description: Unknown, finished or expired request
+
+  /oidc/login/complete:
+    get:
+      summary: Redeem a completion ticket (browser)
+      description: Only works in the browser that started the request. Opens the SSO session and continues to the authorization callback.
+      operationId: oidcLoginComplete
+      tags:
+        - Single Sign-On
+      parameters:
+        - { name: authRequestID, in: query, required: true, schema: { type: string, format: uuid } }
+        - { name: ticket, in: query, required: true, schema: { type: string } }
+      responses:
+        '302':
+          description: Redirect to /oauth2/authorize/callback
+        '400':
+          description: Wrong browser, unknown ticket or expired request
+
+  /v1/oidc/auth-requests/{id}:
+    get:
+      summary: Describe a sign-in request (realm-portal only)
+      operationId: oidcAuthRequestInfo
+      tags:
+        - Single Sign-On
+      security:
+        - OIDCClientBasic: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: What the sign-in page needs to show
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OIDCLoginRequestInfo'
+        '401':
+          description: Caller is not the portal client
+        '404':
+          description: Unknown, finished or expired request
+
+  /v1/oidc/login/password:
+    post:
+      summary: Password step of a sign-in request (realm-portal only)
+      operationId: oidcLoginPassword
+      tags:
+        - Single Sign-On
+      security:
+        - OIDCClientBasic: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [auth_request_id, identifier, password]
+              properties:
+                auth_request_id:
+                  type: string
+                  format: uuid
+                identifier:
+                  type: string
+                  description: Username or email
+                password:
+                  type: string
+      responses:
+        '200':
+          description: "`complete` with the completion URL, or `2fa_required`"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OIDCLoginResult'
+        '401':
+          description: Wrong credentials, or the caller is not the portal client
+        '403':
+          description: Account deactivated, or the app requires 2FA the account does not have
+        '429':
+          description: Too many attempts
+
+  /v1/oidc/login/2fa:
+    post:
+      summary: Second-factor step of a sign-in request (realm-portal only)
+      description: Accepted after any first factor (password, Google or GitHub). Takes a TOTP code or a recovery code.
+      operationId: oidcLoginSecondFactor
+      tags:
+        - Single Sign-On
+      security:
+        - OIDCClientBasic: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [auth_request_id, code]
+              properties:
+                auth_request_id:
+                  type: string
+                  format: uuid
+                code:
+                  type: string
+      responses:
+        '200':
+          description: "`complete` with the completion URL"
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OIDCLoginResult'
+        '400':
+          description: No first factor recorded for this request
+        '401':
+          description: Wrong code
+        '429':
+          description: Too many attempts
+
+  /v1/authz/ability:
+    get:
+      summary: The caller's compiled CASL rules for an app
+      description: For UI gating only; realm-api enforces the same rules on every call.
+      operationId: authzAbility
+      tags:
+        - Permissions
+      security:
+        - OIDCAccessToken: []
+      parameters:
+        - { name: client_id, in: query, description: App to compile app roles for; empty means realm-wide roles only., schema: { type: string } }
+      responses:
+        '200':
+          description: Rules
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                  rules:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/CaslRule'
+
+  /v1/authz/simulate:
+    post:
+      summary: Check what a user may do
+      description: Requires `simulate` on `portal:User`. Returns the decision and the rule that made it.
+      operationId: authzSimulate
+      tags:
+        - Permissions
+      security:
+        - OIDCAccessToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_id, action, subject]
+              properties:
+                user_id:
+                  type: string
+                  format: uuid
+                client_id:
+                  type: string
+                action:
+                  type: string
+                  example: update
+                subject:
+                  type: string
+                  example: hq:Post
+                field:
+                  type: string
+                object:
+                  type: object
+                  additionalProperties: true
+      responses:
+        '200':
+          description: Decision
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  allowed:
+                    type: boolean
+                  rule:
+                    oneOf:
+                      - $ref: '#/components/schemas/CaslRule'
+                      - type: 'null'
+                  rule_count:
+                    type: integer
+        '403':
+          description: Not allowed to simulate for this user
+
+  /v1/authz/roles:
+    get:
+      summary: List roles
+      operationId: authzListRoles
+      tags:
+        - Permissions
+      security:
+        - OIDCAccessToken: []
+      responses:
+        '200':
+          description: Roles
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  roles:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AuthzRole'
+    post:
+      summary: Create a role
+      description: Rules are validated like the compiler will use them; `superadmin` and `legacy:*` keys are reserved.
+      operationId: authzCreateRole
+      tags:
+        - Permissions
+      security:
+        - OIDCAccessToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuthzRoleInput'
+      responses:
+        '201':
+          description: Created
+        '400':
+          description: Invalid key, name or rules
+        '403':
+          description: Not allowed
+        '409':
+          description: Key already exists
+
+  /v1/authz/roles/{id}:
+    put:
+      summary: Update a role's name, description and rules
+      operationId: authzUpdateRole
+      tags:
+        - Permissions
+      security:
+        - OIDCAccessToken: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuthzRoleInput'
+      responses:
+        '200':
+          description: Updated
+        '409':
+          description: System roles are read-only
+    delete:
+      summary: Delete a role
+      operationId: authzDeleteRole
+      tags:
+        - Permissions
+      security:
+        - OIDCAccessToken: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Deleted
+        '409':
+          description: System roles are read-only
+
+  /v1/authz/users:
+    get:
+      summary: Search users
+      operationId: authzListUsers
+      tags:
+        - Permissions
+      security:
+        - OIDCAccessToken: []
+      parameters:
+        - { name: search, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, default: 20 } }
+        - { name: offset, in: query, schema: { type: integer, default: 0 } }
+      responses:
+        '200':
+          description: Users
+
+  /v1/authz/users/{id}:
+    get:
+      summary: A user's roles and overrides
+      operationId: authzGetUserAccess
+      tags:
+        - Permissions
+      security:
+        - OIDCAccessToken: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Profile, assignments and overrides
+
+  /v1/authz/assignments:
+    post:
+      summary: Grant a role, optionally scoped and expiring
+      operationId: authzCreateAssignment
+      tags:
+        - Permissions
+      security:
+        - OIDCAccessToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_id, role_id]
+              properties:
+                user_id:
+                  type: string
+                  format: uuid
+                role_id:
+                  type: string
+                  format: uuid
+                scope:
+                  type: object
+                  additionalProperties: true
+                  description: CASL conditions ANDed into every rule of the role
+                expires_at:
+                  type: string
+                  format: date-time
+      responses:
+        '201':
+          description: Granted
+        '403':
+          description: Not allowed (guardrails included, e.g. changing your own access)
+
+  /v1/authz/assignments/{id}:
+    delete:
+      summary: Revoke a role
+      operationId: authzDeleteAssignment
+      tags:
+        - Permissions
+      security:
+        - OIDCAccessToken: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Revoked
+        '409':
+          description: Mirrored from the legacy admin list; change it there
+
+  /v1/authz/overrides:
+    post:
+      summary: Grant or revoke one rule for one user
+      operationId: authzCreateOverride
+      tags:
+        - Permissions
+      security:
+        - OIDCAccessToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_id, effect, rule]
+              properties:
+                user_id:
+                  type: string
+                  format: uuid
+                client_id:
+                  type: string
+                effect:
+                  type: string
+                  enum: [allow, deny]
+                rule:
+                  $ref: '#/components/schemas/CaslRule'
+                reason:
+                  type: string
+                expires_at:
+                  type: string
+                  format: date-time
+      responses:
+        '201':
+          description: Created
+
+  /v1/authz/overrides/{id}:
+    delete:
+      summary: Remove an override
+      operationId: authzDeleteOverride
+      tags:
+        - Permissions
+      security:
+        - OIDCAccessToken: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Removed
+
+  /v1/authz/audit:
+    get:
+      summary: Recent permission changes
+      operationId: authzAudit
+      tags:
+        - Permissions
+      security:
+        - OIDCAccessToken: []
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, default: 100, maximum: 500 } }
+      responses:
+        '200':
+          description: Audit entries, newest first
+
 components:
   securitySchemes:
     PasetoAuth:
@@ -1704,6 +2360,14 @@ components:
       in: header
       name: X-API-Token
       description: API token passed via X-API-Token or X-API-Key header
+    OIDCAccessToken:
+      type: http
+      scheme: bearer
+      description: Opaque access token issued by this server's OIDC provider (/oauth2/token). Also accepted wherever PasetoAuth is.
+    OIDCClientBasic:
+      type: http
+      scheme: basic
+      description: Registered OIDC client id and secret (cmd/token oidc-client-create). The /v1/oidc login API accepts only the portal client.
 
   schemas:
     RootResponse:
@@ -3168,6 +3832,150 @@ components:
           items:
             $ref: '#/components/schemas/PasteSummary'
 
+    OIDCTokenResponse:
+      type: object
+      properties:
+        access_token:
+          type: string
+          description: Opaque, revocable access token
+        token_type:
+          type: string
+          example: Bearer
+        expires_in:
+          type: integer
+          example: 600
+        refresh_token:
+          type: string
+          description: Present when offline_access was granted; rotates on every use
+        id_token:
+          type: string
+          description: JWT signed with EdDSA (Ed25519)
 
+    OIDCLoginRequestInfo:
+      type: object
+      properties:
+        client_id:
+          type: string
+        client_name:
+          type: string
+        login_hint:
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+        providers:
+          type: array
+          description: Upstream identity providers offered at sign-in
+          items:
+            type: string
+            enum: [google, github]
+        requires_mfa:
+          type: boolean
+        first_party:
+          type: boolean
+        second_factor_pending:
+          type: boolean
+          description: A first factor succeeded and a 2FA code is owed
 
+    OIDCLoginResult:
+      type: object
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          enum: [complete, 2fa_required, error]
+        redirect_url:
+          type: string
+          format: uri
+          description: Completion URL the browser must open (status complete)
+        error:
+          type: string
 
+    CaslRule:
+      type: object
+      description: A CASL raw rule. Supported condition operators are $eq $ne $in $nin $all $gt $gte $lt $lte $exists $size $elemMatch; `${user.id}` is replaced with the user's id.
+      required:
+        - action
+      properties:
+        action:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: string
+        subject:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: string
+        fields:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: string
+        conditions:
+          type: object
+          additionalProperties: true
+        inverted:
+          type: boolean
+        reason:
+          type: string
+      example:
+        action: update
+        subject: hq:Post
+        fields: [title, body]
+        conditions:
+          authorId: ${user.id}
+
+    AuthzRole:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        key:
+          type: string
+          example: hq:editor
+        client_id:
+          type: [string, 'null']
+          description: App the role applies to; null for every app
+        name:
+          type: string
+        description:
+          type: string
+        rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/CaslRule'
+        is_system:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    AuthzRoleInput:
+      type: object
+      required:
+        - name
+        - rules
+      properties:
+        key:
+          type: string
+          description: Required on create; ignored on update
+        client_id:
+          type: [string, 'null']
+        name:
+          type: string
+        description:
+          type: string
+        rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/CaslRule'
