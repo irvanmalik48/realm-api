@@ -13,6 +13,10 @@ const (
 	idTokenLifetime     = 5 * time.Minute
 	accessTokenLifetime = 10 * time.Minute
 	refreshTokenTTL     = 30 * 24 * time.Hour
+	// refreshReuseGrace lets a refresh token be used again shortly after it rotated. A
+	// browser often sends several requests at once when its access token expires, and each
+	// refreshes with the same token; only reuse after this window counts as theft.
+	refreshReuseGrace = 30 * time.Second
 	authRequestTTL      = 15 * time.Minute
 	completionTicketTTL = 2 * time.Minute
 
