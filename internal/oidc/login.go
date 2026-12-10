@@ -232,8 +232,11 @@ type loginRequestInfo struct {
 	ClientName  string   `json:"client_name"`
 	LoginHint   string   `json:"login_hint,omitempty"`
 	Scopes      []string `json:"scopes"`
+	Providers   []string `json:"providers"`
 	RequiresMFA bool     `json:"requires_mfa"`
 	FirstParty  bool     `json:"first_party"`
+	// SecondFactorPending is true when a first factor succeeded and a 2FA code is owed.
+	SecondFactorPending bool `json:"second_factor_pending"`
 }
 
 type loginResult struct {
@@ -276,7 +279,10 @@ func (s *Server) handleRequestInfo(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, loginRequestInfo{
 		ClientID: client.id, ClientName: client.name, LoginHint: req.LoginHint, Scopes: req.Scopes,
-		RequiresMFA: req.wantsMFA() || client.requireMFA, FirstParty: client.firstParty,
+		Providers:           nonNil(s.upstreamProviders),
+		RequiresMFA:         req.wantsMFA() || client.requireMFA,
+		FirstParty:          client.firstParty,
+		SecondFactorPending: req.PendingUserID != nil && firstFactor(req.PendingAMR) != "",
 	})
 }
 
@@ -363,7 +369,11 @@ func (s *Server) handleSecondFactor(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	req, err := s.storage.authRequestByID(ctx, in.AuthRequestID)
-	if err != nil || req.IsDone || req.PendingUserID == nil || !slices.Contains(req.PendingAMR, amrPassword) {
+	first := ""
+	if err == nil {
+		first = firstFactor(req.PendingAMR)
+	}
+	if err != nil || req.IsDone || req.PendingUserID == nil || first == "" {
 		writeJSON(w, http.StatusBadRequest, loginResult{Status: "error", Error: errRequestUnusable.Error()})
 		return
 	}
@@ -387,28 +397,26 @@ func (s *Server) handleSecondFactor(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, status, loginResult{Status: "error", Error: err.Error()})
 		return
 	}
-	s.issueCompletion(w, r, req.ID, user.ID, []string{amrPassword, amrOTP, amrMFA})
+	s.issueCompletion(w, r, req.ID, user.ID, []string{first, amrOTP, amrMFA})
+}
+
+// firstFactor returns the first factor recorded for a request that still owes a second
+// one: "pwd", or an upstream provider. It returns "" once a second factor is recorded.
+func firstFactor(amr []string) string {
+	if slices.Contains(amr, amrOTP) || len(amr) == 0 {
+		return ""
+	}
+	return amr[0]
 }
 
 // issueCompletion stores a one-time ticket for an authenticated user and returns the
 // URL the browser must open to finish signing in.
 func (s *Server) issueCompletion(w http.ResponseWriter, r *http.Request, id, userID uuid.UUID, amr []string) {
-	ticket, err := randomToken()
+	target, err := s.completionURL(r.Context(), id, userID, amr)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, loginResult{Status: "error", Error: "sign-in is temporarily unavailable"})
-		return
-	}
-	tag, err := s.storage.db.Pool.Exec(r.Context(), `
-		UPDATE oidc_auth_requests
-		SET pending_user_id = $2, pending_amr = $3, completion_hash = $4,
-		    expires_at = LEAST(expires_at, NOW() + make_interval(secs => $5))
-		WHERE id = $1 AND NOT done AND expires_at > NOW()`,
-		id, userID, amr, s.storage.hash(ticket), completionTicketTTL.Seconds())
-	if err != nil || tag.RowsAffected() != 1 {
 		writeJSON(w, http.StatusBadRequest, loginResult{Status: "error", Error: errRequestUnusable.Error()})
 		return
 	}
-	target := s.issuer + "/oidc/login/complete?authRequestID=" + url.QueryEscape(id.String()) + "&ticket=" + url.QueryEscape(ticket)
 	writeJSON(w, http.StatusOK, loginResult{Status: "complete", RedirectURL: target})
 }
 
