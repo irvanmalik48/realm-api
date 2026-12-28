@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -48,6 +49,40 @@ func (w *ProcessFileWorker) Work(ctx context.Context, job *river.Job[ProcessFile
 	return w.processor.ProcessAsync(ctx, job.Args.FileID, job.Args.GenerateWebP)
 }
 
+// PurgePastesArgs is the periodic job that deletes long-expired pastes.
+type PurgePastesArgs struct{}
+
+// Kind identifies the job kind for River dispatcher.
+func (PurgePastesArgs) Kind() string { return "purge_expired_pastes" }
+
+// PastePurger deletes expired pastes and reports how many it removed.
+type PastePurger interface {
+	PurgeExpired(ctx context.Context) (int64, error)
+}
+
+// PurgePastesWorker deletes long-expired pastes.
+type PurgePastesWorker struct {
+	river.WorkerDefaults[PurgePastesArgs]
+	purger PastePurger
+}
+
+// Work executes the purge job.
+func (w *PurgePastesWorker) Work(ctx context.Context, _ *river.Job[PurgePastesArgs]) error {
+	if w.purger == nil {
+		return nil
+	}
+	removed, err := w.purger.PurgeExpired(ctx)
+	if err != nil {
+		return err
+	}
+	if removed > 0 {
+		slog.Info("River: deleted expired pastes", "count", removed)
+	}
+	return nil
+}
+
+const purgePastesInterval = 6 * time.Hour
+
 // Queue manages background job execution and enqueueing.
 type Queue interface {
 	Start(ctx context.Context) error
@@ -60,7 +95,7 @@ type riverQueue struct {
 }
 
 // New initializes River background queue, runs migrations, and registers workers.
-func New(ctx context.Context, pool *pgxpool.Pool, processor FileProcessor) (Queue, error) {
+func New(ctx context.Context, pool *pgxpool.Pool, processor FileProcessor, purger PastePurger) (Queue, error) {
 	if pool == nil {
 		return &noopQueue{}, nil
 	}
@@ -79,6 +114,7 @@ func New(ctx context.Context, pool *pgxpool.Pool, processor FileProcessor) (Queu
 	// 2. Register workers
 	workers := river.NewWorkers()
 	river.AddWorker(workers, &ProcessFileWorker{processor: processor})
+	river.AddWorker(workers, &PurgePastesWorker{purger: purger})
 
 	// 3. Initialize River Client
 	client, err := river.NewClient(riverpgxv5.New(pool), &river.Config{
@@ -86,6 +122,13 @@ func New(ctx context.Context, pool *pgxpool.Pool, processor FileProcessor) (Queu
 			river.QueueDefault: {MaxWorkers: 5},
 		},
 		Workers: workers,
+		PeriodicJobs: []*river.PeriodicJob{
+			river.NewPeriodicJob(
+				river.PeriodicInterval(purgePastesInterval),
+				func() (river.JobArgs, *river.InsertOpts) { return PurgePastesArgs{}, nil },
+				&river.PeriodicJobOpts{RunOnStart: true},
+			),
+		},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize river client: %w", err)
