@@ -134,7 +134,7 @@ func run() error {
 
 		qCtx, qCancel := context.WithTimeout(context.Background(), 20*time.Second)
 		var qErr error
-		jobQueue, qErr = queue.New(qCtx, db.Pool, initialStorageSvc)
+		jobQueue, qErr = queue.New(qCtx, db.Pool, initialStorageSvc, service.NewPasteService(repository.NewPasteRepository(db)))
 		qCancel()
 		if qErr != nil {
 			slog.Warn("Failed to initialize background job queue", "error", qErr)
