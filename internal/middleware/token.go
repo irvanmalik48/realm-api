@@ -210,6 +210,33 @@ func OptionalToken(svc service.TokenService, limiter *auth.TokenRateLimiter) fib
 	}
 }
 
+// OptionalPermission never rejects a request. It marks callers holding any of the scopes, so
+// a public read route can also show them drafts or unlisted items. It relies on
+// OptionalUserAuth and OptionalToken having run first.
+func OptionalPermission(svc service.TokenService, adminRepo repository.AdminRepository, scopes ...string) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		if token := GetAuthenticatedToken(c); token != nil {
+			for _, scope := range scopes {
+				if svc.HasScope(token, scope) {
+					c.Locals(handler.PrivateReadLocal, true)
+					break
+				}
+			}
+			return c.Next()
+		}
+
+		if userID, ok := GetAuthenticatedUserID(c); ok && adminRepo != nil {
+			allowed, err := repository.UserHasAnyPermission(c.Context(), adminRepo, userID, scopes)
+			if err != nil {
+				// Answering with only public items would look like the private ones are gone
+				return handler.ErrorResponse(c, "Permissions are temporarily unavailable", http.StatusServiceUnavailable)
+			}
+			c.Locals(handler.PrivateReadLocal, allowed)
+		}
+		return c.Next()
+	}
+}
+
 // GetAuthenticatedToken helper retrieves token from fiber context
 func GetAuthenticatedToken(c *fiber.Ctx) *model.APIToken {
 	val := c.Locals("token")
