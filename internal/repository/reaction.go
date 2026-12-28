@@ -48,10 +48,14 @@ func (r *reactionRepository) GetReactionsBySlug(ctx context.Context, slug string
 	for rows.Next() {
 		var rType string
 		var count int
-		if err := rows.Scan(&rType, &count); err == nil {
-			reactionsMap[rType] = count
-			totalCount += count
+		if err := rows.Scan(&rType, &count); err != nil {
+			return nil, fmt.Errorf("failed to scan reaction count: %w", err)
 		}
+		reactionsMap[rType] = count
+		totalCount += count
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read reaction counts: %w", err)
 	}
 
 	// 2. Get user's active reaction (at most 1 per post)
@@ -163,7 +167,7 @@ func (r *reactionRepository) GetSummaries(ctx context.Context, limit, offset int
 	args := []interface{}{}
 	if search != "" {
 		whereClause = "WHERE post_slug ILIKE $1"
-		args = append(args, "%"+search+"%")
+		args = append(args, likePattern(search))
 	}
 
 	query := fmt.Sprintf(`
@@ -198,6 +202,9 @@ func (r *reactionRepository) GetSummaries(ctx context.Context, limit, offset int
 			orderedSlugs = append(orderedSlugs, slug)
 		}
 		summaryMap[slug][rType] = count
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read reaction summaries: %w", err)
 	}
 
 	if len(orderedSlugs) == 0 {
@@ -250,4 +257,3 @@ func (r *reactionRepository) DeleteReaction(ctx context.Context, slug string, us
 	}
 	return nil
 }
-
