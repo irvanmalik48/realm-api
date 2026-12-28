@@ -26,7 +26,7 @@ func TestAuthzRepositoryIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(db.Close)
 
 	newUser := func(name string) uuid.UUID {
 		t.Helper()
