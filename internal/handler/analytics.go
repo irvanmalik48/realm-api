@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"log"
 	"net/http"
 
 	"github.com/gofiber/fiber/v2"
@@ -46,7 +47,8 @@ func (h *AnalyticsHandler) TrackEvent(c *fiber.Ctx) error {
 
 	clientIP := c.IP()
 	if err := h.svc.TrackEvent(c.Context(), &req, clientIP); err != nil {
-		return ErrorResponse(c, "Failed to record event: "+err.Error(), http.StatusInternalServerError)
+		log.Printf("[Analytics] TrackEvent error: %v", err)
+		return ErrorResponse(c, "Failed to record event", http.StatusInternalServerError)
 	}
 
 	return JSONResponse(c, fiber.Map{"status": "recorded"}, http.StatusCreated, 0)
@@ -58,7 +60,8 @@ func (h *AnalyticsHandler) GetStats(c *fiber.Ctx) error {
 	site := c.Query("site", "all")
 	stats, err := h.svc.GetStats(c.Context(), period, site)
 	if err != nil {
-		return ErrorResponse(c, "Failed to retrieve analytics stats: "+err.Error(), http.StatusInternalServerError)
+		log.Printf("[Analytics] GetStats error: %v", err)
+		return ErrorResponse(c, "Failed to retrieve analytics stats", http.StatusInternalServerError)
 	}
 
 	return JSONResponse(c, stats, http.StatusOK, 0)
