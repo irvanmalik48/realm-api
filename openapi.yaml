@@ -954,7 +954,7 @@ paths:
         - name: published
           in: query
           required: false
-          description: Filter by publication status (true or false)
+          description: Filter by publication status. Drafts are only returned to callers with a posts permission; everyone else gets published articles.
           schema:
             type: boolean
             default: true
@@ -1035,6 +1035,7 @@ paths:
         - name: include_drafts
           in: query
           required: false
+          description: Also find drafts. Ignored unless the caller has a posts permission.
           schema:
             type: boolean
             default: false
@@ -1459,7 +1460,7 @@ paths:
         - name: public
           in: query
           required: false
-          description: Filter by public visibility (true or false)
+          description: Filter by public visibility. Unlisted pastes are only returned to their author (with user_id) and to callers with pastes:read or pastes:delete.
           schema:
             type: boolean
         - name: user_id
@@ -1472,7 +1473,7 @@ paths:
         - name: limit
           in: query
           required: false
-          description: Maximum number of pastes to return (default 50, max 100)
+          description: Maximum number of pastes to return (default 50, max 200)
           schema:
             type: integer
             default: 50
@@ -1516,13 +1517,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/PasteDetail'
         '400':
-          description: Content cannot be empty or invalid request payload
+          description: Empty or non-text content, a title or syntax that is too long, an invalid expiration, or a malformed payload
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '413':
-          description: Paste content exceeds maximum size limit (512 KB)
+          description: Paste content exceeds the maximum size (10 MB)
           content:
             application/json:
               schema:
@@ -1538,7 +1539,7 @@ paths:
     get:
       summary: Retrieve a paste by slug
       description: >-
-        Fetches paste metadata and content. If the paste is encrypted with Argon2id + XChaCha20-Poly1305, omitting the password returns metadata with content empty and is_encrypted true. Supplying the correct password via X-Paste-Password header or password query parameter returns the decrypted plaintext content.
+        Fetches paste metadata and content. If the paste is encrypted with Argon2id + XChaCha20-Poly1305, omitting the password returns metadata with content empty and is_encrypted true. Supplying the correct password via X-Paste-Password header or password query parameter returns the decrypted plaintext content. A burn-after-read paste is deleted once its content is returned; HEAD requests, locked views and wrong passwords leave it in place.
       operationId: getPaste
       tags:
         - Pastebin
@@ -1561,10 +1562,17 @@ paths:
         - name: password
           in: query
           required: false
-          description: Optional decryption passphrase query parameter (alternative to X-Paste-Password header)
+          description: Optional decryption passphrase query parameter. Prefer the X-Paste-Password header, which stays out of logs and browser history.
           schema:
             type: string
             format: password
+        - name: hold_burn
+          in: query
+          required: false
+          description: Return a burn-after-read paste without its content instead of consuming it
+          schema:
+            type: boolean
+            default: false
       responses:
         '200':
           description: Paste details and decrypted content (or metadata-only if encrypted without password)
@@ -3763,6 +3771,14 @@ components:
           type: integer
           example: 19
           description: Total access view counter
+        size:
+          type: integer
+          example: 1024
+          description: Content size in bytes
+        burn_after_read:
+          type: boolean
+          example: false
+          description: Whether the paste is deleted after its first read
         expires_at:
           type: string
           format: date-time
@@ -3790,7 +3806,7 @@ components:
         content:
           type: string
           example: "#!/usr/bin/env bash\necho 'deploying...'\n"
-          description: Snippet body text or code (maximum size 512 KB)
+          description: Snippet body text or code (UTF-8, maximum size 10 MB)
         syntax:
           type: string
           example: bash
@@ -3814,8 +3830,12 @@ components:
         ttl:
           type: string
           example: 7d
-          enum: [1h, 1d, 7d, 30d, never]
-          description: Relative time-to-live string shorthand (1h, 1d, 7d, 30d, never)
+          enum: [burn, 10m, 1h, 1d, 7d, 30d, never]
+          description: Relative time-to-live shorthand. burn deletes the paste after its first read.
+        burn_after_read:
+          type: boolean
+          default: false
+          description: Delete the paste after its first read
 
     PastesListResponse:
       type: object
