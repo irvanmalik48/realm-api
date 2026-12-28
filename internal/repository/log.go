@@ -68,7 +68,7 @@ func (r *logRepository) GetLogs(ctx context.Context, limit, offset int, level, s
 
 	if search != "" {
 		whereClause += fmt.Sprintf(" AND (message ILIKE $%d OR component ILIKE $%d)", argIdx, argIdx)
-		args = append(args, "%"+search+"%")
+		args = append(args, likePattern(search))
 		argIdx++
 	}
 
@@ -109,6 +109,9 @@ func (r *logRepository) GetLogs(ctx context.Context, limit, offset int, level, s
 			return nil, 0, fmt.Errorf("failed to scan log: %w", err)
 		}
 		logs = append(logs, l)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("failed to read logs: %w", err)
 	}
 
 	return logs, total, nil
