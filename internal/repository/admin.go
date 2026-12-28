@@ -8,13 +8,13 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/irvanmalik48/realm-api/internal/database"
 	"github.com/irvanmalik48/realm-api/internal/model"
+	"github.com/jackc/pgx/v5"
 )
 
 var (
-	ErrAdminNotFound = errors.New("admin user not found")
+	ErrAdminNotFound          = errors.New("admin user not found")
 	ErrCannotRemoveSuperadmin = errors.New("cannot remove superadmin")
 )
 
@@ -63,6 +63,10 @@ func (r *adminRepository) ListAdmins(ctx context.Context) ([]model.AdminUser, er
 		a.User = u
 		admins = append(admins, a)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read admin users: %w", err)
+	}
+
 	return admins, nil
 }
 
