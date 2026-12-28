@@ -77,6 +77,9 @@ func (r *commentRepository) GetCommentsBySlug(ctx context.Context, slug string, 
 		allComments = append(allComments, c)
 		totalCount++
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read comments: %w", err)
+	}
 
 	// Group into nested structure (top-level with replies)
 	commentMap := make(map[uuid.UUID]*model.CommentDTO)
@@ -138,12 +141,12 @@ func (r *commentRepository) CreateComment(ctx context.Context, comment *model.Po
 	}
 
 	return &model.CommentDTO{
-		ID:        comment.ID,
-		PostSlug:  comment.PostSlug,
-		ParentID:  comment.ParentID,
-		Content:   comment.Content,
-		IsEdited:  comment.IsEdited,
-		IsAuthor:  true,
+		ID:       comment.ID,
+		PostSlug: comment.PostSlug,
+		ParentID: comment.ParentID,
+		Content:  comment.Content,
+		IsEdited: comment.IsEdited,
+		IsAuthor: true,
 		Author: model.CommentAuthorDTO{
 			ID:        comment.UserID,
 			Username:  uName,
@@ -184,12 +187,12 @@ func (r *commentRepository) UpdateComment(ctx context.Context, commentID, userID
 	}
 
 	return &model.CommentDTO{
-		ID:        commentID,
-		PostSlug:  postSlug,
-		ParentID:  parentID,
-		Content:   content,
-		IsEdited:  isEdited,
-		IsAuthor:  true,
+		ID:       commentID,
+		PostSlug: postSlug,
+		ParentID: parentID,
+		Content:  content,
+		IsEdited: isEdited,
+		IsAuthor: true,
 		Author: model.CommentAuthorDTO{
 			ID:        userID,
 			Username:  uName,
@@ -252,7 +255,7 @@ func (r *commentRepository) ListAll(ctx context.Context, limit, offset int, post
 
 	if search != "" {
 		whereClause += fmt.Sprintf(" AND (c.content ILIKE $%d OR u.username ILIKE $%d OR u.full_name ILIKE $%d)", argIdx, argIdx, argIdx)
-		args = append(args, "%"+search+"%")
+		args = append(args, likePattern(search))
 		argIdx++
 	}
 
@@ -311,6 +314,9 @@ func (r *commentRepository) ListAll(ctx context.Context, limit, offset int, post
 		c.Replies = make([]model.CommentDTO, 0)
 		comments = append(comments, c)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("failed to read comments: %w", err)
+	}
 
 	return comments, total, nil
 }
@@ -356,11 +362,11 @@ func (r *commentRepository) AdminUpdate(ctx context.Context, commentID uuid.UUID
 	}
 
 	return &model.CommentDTO{
-		ID:        commentID,
-		PostSlug:  postSlug,
-		ParentID:  parentID,
-		Content:   content,
-		IsEdited:  isEdited,
+		ID:       commentID,
+		PostSlug: postSlug,
+		ParentID: parentID,
+		Content:  content,
+		IsEdited: isEdited,
 		Author: model.CommentAuthorDTO{
 			ID:        userID,
 			Username:  uName,
@@ -372,4 +378,3 @@ func (r *commentRepository) AdminUpdate(ctx context.Context, commentID uuid.UUID
 		UpdatedAt: updatedAt,
 	}, nil
 }
-
