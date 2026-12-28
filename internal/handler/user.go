@@ -43,6 +43,15 @@ func (h *UserHandler) SetSessionRevoker(r SessionRevoker) {
 	h.revoker = r
 }
 
+// PrivateReadLocal is set by the permission middleware on public read routes when the caller
+// may also see what the public cannot, such as drafts and unlisted pastes.
+const PrivateReadLocal = "caller_reads_private"
+
+func canReadPrivate(c *fiber.Ctx) bool {
+	allowed, ok := c.Locals(PrivateReadLocal).(bool)
+	return ok && allowed
+}
+
 // SuperadminLocal is set by the permission middleware when the user may do everything.
 const SuperadminLocal = "caller_is_superadmin"
 
