@@ -3,6 +3,7 @@ package handler
 import (
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -36,6 +37,31 @@ func isCLIClient(c *fiber.Ctx) bool {
 	return strings.Contains(accept, "text/plain") && !strings.Contains(accept, "text/html") && !strings.Contains(accept, "application/json")
 }
 
+// formContent reads the paste from the "c", "content" or "file" form field, sent either as
+// text or as a file part ("curl -F c=@main.go").
+func formContent(c *fiber.Ctx) (string, error) {
+	for _, name := range []string{"c", "content", "file"} {
+		if val := c.FormValue(name); val != "" {
+			return val, nil
+		}
+		header, err := c.FormFile(name)
+		if err != nil {
+			continue // No such file part
+		}
+		file, err := header.Open()
+		if err != nil {
+			return "", err
+		}
+		data, err := io.ReadAll(file)
+		_ = file.Close()
+		if err != nil {
+			return "", err
+		}
+		return string(data), nil
+	}
+	return "", nil
+}
+
 func (h *PasteHandler) CreatePaste(c *fiber.Ctx) error {
 	var req model.CreatePasteRequest
 	contentType := c.Get("Content-Type")
@@ -47,13 +73,13 @@ func (h *PasteHandler) CreatePaste(c *fiber.Ctx) error {
 	} else {
 		// Non-JSON input: CLI piping, plain text, or multipart form-data
 		_ = c.BodyParser(&req)
-		if formVal := c.FormValue("c"); formVal != "" {
-			req.Content = formVal
-		} else if formVal := c.FormValue("content"); formVal != "" {
-			req.Content = formVal
-		} else if formVal := c.FormValue("file"); formVal != "" {
-			req.Content = formVal
-		} else if req.Content == "" && len(c.Body()) > 0 {
+		form, err := formContent(c)
+		if err != nil {
+			return ErrorResponse(c, "Could not read the uploaded file", http.StatusBadRequest)
+		}
+		if form != "" {
+			req.Content = form
+		} else if req.Content == "" && !strings.Contains(contentType, "multipart/form-data") {
 			req.Content = string(c.Body())
 		}
 
@@ -84,7 +110,7 @@ func (h *PasteHandler) CreatePaste(c *fiber.Ctx) error {
 
 	paste, err := h.svc.CreatePaste(c.Context(), &req, userID)
 	if err != nil {
-		if errors.Is(err, service.ErrEmptyPasteContent) {
+		if service.IsPasteInputError(err) {
 			return ErrorResponse(c, err.Error(), http.StatusBadRequest)
 		}
 		if errors.Is(err, service.ErrPasteTooLarge) {
@@ -125,7 +151,12 @@ func (h *PasteHandler) GetPaste(c *fiber.Ctx) error {
 	}
 
 	password := getPastePassword(c)
-	paste, err := h.svc.GetPasteBySlug(c.Context(), slug, password)
+	read := h.svc.GetPasteBySlug
+	// HEAD never shows the content, so it must not use up the only view either
+	if c.Query("hold_burn") == "true" || c.Method() == fiber.MethodHead {
+		read = h.svc.PreviewPaste
+	}
+	paste, err := read(c.Context(), slug, password)
 	if err != nil {
 		if errors.Is(err, repository.ErrPasteNotFound) {
 			return ErrorResponse(c, "Paste not found", http.StatusNotFound)
@@ -140,7 +171,13 @@ func (h *PasteHandler) GetPaste(c *fiber.Ctx) error {
 		return ErrorResponse(c, "Failed to retrieve paste", http.StatusInternalServerError)
 	}
 
+	setPasteCachePolicy(c)
 	return JSONResponse(c, paste, http.StatusOK, 0)
+}
+
+// setPasteCachePolicy keeps decrypted and single-view content out of shared caches.
+func setPasteCachePolicy(c *fiber.Ctx) {
+	c.Set("Cache-Control", "private, no-store")
 }
 
 func (h *PasteHandler) GetRawPaste(c *fiber.Ctx) error {
@@ -150,7 +187,17 @@ func (h *PasteHandler) GetRawPaste(c *fiber.Ctx) error {
 	}
 
 	password := getPastePassword(c)
-	content, err := h.svc.GetRawContent(c.Context(), slug, password)
+	var content string
+	var err error
+	if c.Method() == fiber.MethodHead {
+		// HEAD never shows the content, so it must not use up the only view
+		var paste *model.Paste
+		if paste, err = h.svc.PreviewPaste(c.Context(), slug, password); err == nil {
+			content = paste.Content
+		}
+	} else {
+		content, err = h.svc.GetRawContent(c.Context(), slug, password)
+	}
 	if err != nil {
 		if errors.Is(err, repository.ErrPasteNotFound) {
 			return c.Status(http.StatusNotFound).SendString("Paste not found")
@@ -170,6 +217,7 @@ func (h *PasteHandler) GetRawPaste(c *fiber.Ctx) error {
 
 	c.Set("Content-Type", "text/plain; charset=utf-8")
 	c.Set("X-Content-Type-Options", "nosniff")
+	setPasteCachePolicy(c)
 	return c.SendString(content)
 }
 
@@ -189,6 +237,16 @@ func (h *PasteHandler) ListPastes(c *fiber.Ctx) error {
 	if userParam := c.Query("user_id"); userParam != "" {
 		if uid, err := uuid.Parse(userParam); err == nil {
 			userID = &uid
+		}
+	}
+
+	// Unlisted pastes are only for people who hold their link, their author and staff
+	if !canReadPrivate(c) {
+		callerID, _ := c.Locals("user_id").(uuid.UUID)
+		ownPastes := userID != nil && callerID != uuid.Nil && *userID == callerID
+		if !ownPastes {
+			publicOnly := true
+			isPublicOnly = &publicOnly
 		}
 	}
 
