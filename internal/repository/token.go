@@ -7,9 +7,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/irvanmalik48/realm-api/internal/database"
 	"github.com/irvanmalik48/realm-api/internal/model"
+	"github.com/jackc/pgx/v5"
 )
 
 var (
@@ -150,6 +150,10 @@ func (r *tokenRepository) List(ctx context.Context) ([]model.APIToken, error) {
 		}
 		tokens = append(tokens, t)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read api tokens: %w", err)
+	}
+
 	return tokens, nil
 }
 
