@@ -367,6 +367,9 @@ func (r *userRepository) GetOAuthAccounts(ctx context.Context, userID uuid.UUID)
 		}
 		accounts = append(accounts, a)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read oauth accounts: %w", err)
+	}
 
 	return accounts, nil
 }
@@ -606,7 +609,7 @@ func (r *userRepository) ListUsers(ctx context.Context, search, provider string,
 
 	if s := strings.TrimSpace(search); s != "" {
 		whereClauses = append(whereClauses, fmt.Sprintf("(LOWER(username) LIKE $%d OR LOWER(email) LIKE $%d OR LOWER(full_name) LIKE $%d)", argIdx, argIdx, argIdx))
-		args = append(args, "%"+strings.ToLower(s)+"%")
+		args = append(args, likePattern(strings.ToLower(s)))
 		argIdx++
 	}
 
@@ -654,6 +657,9 @@ func (r *userRepository) ListUsers(ctx context.Context, search, provider string,
 		users = append(users, &u)
 		userIDs = append(userIDs, u.ID)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("failed to read users: %w", err)
+	}
 
 	if len(users) == 0 {
 		return []model.UserDTO{}, total, nil
@@ -665,15 +671,21 @@ func (r *userRepository) ListUsers(ctx context.Context, search, provider string,
 		WHERE user_id = ANY($1)
 	`
 	accRows, err := r.db.Pool.Query(ctx, accountsQuery, userIDs)
+	if err != nil {
+		return nil, 0, fmt.Errorf("failed to list linked accounts: %w", err)
+	}
+	defer accRows.Close()
+
 	oauthMap := make(map[uuid.UUID][]model.OAuthAccount)
-	if err == nil {
-		defer accRows.Close()
-		for accRows.Next() {
-			var a model.OAuthAccount
-			if scanErr := accRows.Scan(&a.ID, &a.UserID, &a.Provider, &a.ProviderID, &a.Email, &a.AvatarURL, &a.CreatedAt); scanErr == nil {
-				oauthMap[a.UserID] = append(oauthMap[a.UserID], a)
-			}
+	for accRows.Next() {
+		var a model.OAuthAccount
+		if err := accRows.Scan(&a.ID, &a.UserID, &a.Provider, &a.ProviderID, &a.Email, &a.AvatarURL, &a.CreatedAt); err != nil {
+			return nil, 0, fmt.Errorf("failed to scan linked account: %w", err)
 		}
+		oauthMap[a.UserID] = append(oauthMap[a.UserID], a)
+	}
+	if err := accRows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("failed to read linked accounts: %w", err)
 	}
 
 	dtos := make([]model.UserDTO, 0, len(users))
