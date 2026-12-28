@@ -45,6 +45,11 @@ type PasteRepository interface {
 	GetPasteBySlug(ctx context.Context, slug string) (*model.Paste, error)
 	ListPastes(ctx context.Context, search, syntax string, isPublicOnly *bool, userID *uuid.UUID, limit, offset int) (*model.PastesListResponse, error)
 	DeletePaste(ctx context.Context, slug string) error
+	// ConsumeBurnPaste deletes a burn-after-read paste and reports whether this call was the
+	// one that deleted it, so only one of several concurrent readers gets the content.
+	ConsumeBurnPaste(ctx context.Context, slug string) (bool, error)
+	// DeleteExpiredBefore removes pastes that expired before the cutoff.
+	DeleteExpiredBefore(ctx context.Context, cutoff time.Time) (int64, error)
 	IncrementViews(ctx context.Context, slug string) error
 }
 
@@ -120,12 +125,23 @@ func (r *pasteRepository) GetPasteBySlug(ctx context.Context, slug string) (*mod
 		return nil, ErrPasteExpired
 	}
 
-	// If configured as single-view burn after reading, delete immediately upon read
-	if p.BurnAfterRead {
-		_, _ = r.db.Pool.Exec(ctx, "DELETE FROM pastes WHERE slug = $1", slug)
-	}
-
 	return &p, nil
+}
+
+func (r *pasteRepository) ConsumeBurnPaste(ctx context.Context, slug string) (bool, error) {
+	res, err := r.db.Pool.Exec(ctx, "DELETE FROM pastes WHERE slug = $1 AND burn_after_read", slug)
+	if err != nil {
+		return false, fmt.Errorf("failed to burn paste: %w", err)
+	}
+	return res.RowsAffected() == 1, nil
+}
+
+func (r *pasteRepository) DeleteExpiredBefore(ctx context.Context, cutoff time.Time) (int64, error) {
+	res, err := r.db.Pool.Exec(ctx, "DELETE FROM pastes WHERE expires_at < $1", cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("failed to delete expired pastes: %w", err)
+	}
+	return res.RowsAffected(), nil
 }
 
 func (r *pasteRepository) IncrementViews(ctx context.Context, slug string) error {
@@ -170,7 +186,7 @@ func (r *pasteRepository) ListPastes(ctx context.Context, search, syntax string,
 
 	if search != "" {
 		conditions = append(conditions, fmt.Sprintf("(title ILIKE $%d OR slug ILIKE $%d)", argIdx, argIdx))
-		args = append(args, "%"+search+"%")
+		args = append(args, likePattern(search))
 		argIdx++
 	}
 
@@ -208,6 +224,9 @@ func (r *pasteRepository) ListPastes(ctx context.Context, search, syntax string,
 			return nil, fmt.Errorf("failed to scan paste summary: %w", err)
 		}
 		pastes = append(pastes, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read pastes: %w", err)
 	}
 
 	return &model.PastesListResponse{
