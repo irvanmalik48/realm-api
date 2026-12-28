@@ -60,7 +60,7 @@ func TestAuthzAdminAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(db.Close)
 
 	suffix := uuid.NewString()[:8]
 	newUser := func(name string) uuid.UUID {
