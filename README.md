@@ -10,7 +10,7 @@ The core backend service for the Realm platform. It handles user authentication,
 - Dual-Engine File Storage: Transparent Zstandard compression on local disk or AWS S3-compatible cloud storage, direct binary streaming and multipart uploads (up to 50 MB), image dimensions extraction, Blurhash computation, and on-the-fly WebP conversion.
 - Posts & Publishing: Full CRUD publishing pipeline with markdown/MDX content, slug-based routing, tag filtering, reading time estimation, and revalidation hooks.
 - Comments & Reactions: Threaded comments, reaction types, administrator moderation, and comment pinning.
-- Encrypted Pastes: Secure paste storage with client and server AES-GCM encryption and Argon2id key derivation.
+- Encrypted Pastes: Password-protected paste storage with XChaCha20-Poly1305 encryption and Argon2id key derivation.
 - Analytics & Telemetry: Privacy-focused page view tracking with site filtering, country code resolution via geo headers, and real-time hardware telemetry (CPU load, core clock frequencies, memory, and database connection pool health).
 - Contact Notifications: Contact form processing with honeypot bot defense and optional notification dispatches to Discord, Telegram, or SMTP email.
 - Single Sign-On: OpenID Connect provider for every Realm app (authorization code + PKCE, Ed25519-signed ID tokens, rotating refresh tokens, SSO sessions), with password, Google and GitHub sign-in and 2FA enforced on every path. realm-portal renders the sign-in screens.
@@ -187,7 +187,7 @@ Permissions are CASL raw rules held in roles (`authz_roles`), granted through as
 
 ### Pastes
 
-- `GET /v1/pastes`: List public pastes.
+- `GET /v1/pastes`: List public pastes (staff and authors also see unlisted ones).
 - `POST /v1/pastes`: Create a new paste (plaintext or encrypted envelope).
 - `GET /v1/pastes/{slug}`: Fetch paste content and expiration metadata.
 - `GET /v1/pastes/{slug}/raw`: Fetch raw paste plaintext.
