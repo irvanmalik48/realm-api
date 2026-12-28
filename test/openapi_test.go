@@ -1,17 +1,31 @@
 package test
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/irvanmalik48/realm-api/internal/config"
+	"github.com/irvanmalik48/realm-api/internal/openapi"
 	"github.com/irvanmalik48/realm-api/internal/router"
 	"gopkg.in/yaml.v3"
 )
+
+// The API serves its embedded copy of the spec, so it must match the one in the repository root.
+func TestOpenAPI_EmbeddedCopyIsCurrent(t *testing.T) {
+	root, err := os.ReadFile("../openapi.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(root, openapi.SpecYAML) {
+		t.Error("internal/openapi/openapi.yaml differs from openapi.yaml; copy the root file over it")
+	}
+}
 
 func TestOpenAPI_Endpoints(t *testing.T) {
 	cfg := &config.Config{
