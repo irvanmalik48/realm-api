@@ -6,9 +6,9 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/irvanmalik48/realm-api/internal/database"
 	"github.com/irvanmalik48/realm-api/internal/model"
+	"github.com/jackc/pgx/v5"
 )
 
 var (
@@ -135,7 +135,7 @@ func (r *storageRepository) List(ctx context.Context, limit, offset int, search,
 
 	if search != "" {
 		whereClauses += fmt.Sprintf(" AND filename ILIKE $%d", argIdx)
-		args = append(args, "%"+search+"%")
+		args = append(args, likePattern(search))
 		argIdx++
 	}
 
@@ -196,6 +196,9 @@ func (r *storageRepository) List(ctx context.Context, limit, offset int, search,
 			return nil, 0, fmt.Errorf("failed to scan file record: %w", err)
 		}
 		records = append(records, record)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("failed to read files: %w", err)
 	}
 
 	return records, total, nil
