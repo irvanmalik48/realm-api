@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,9 +18,12 @@ import (
 	"github.com/irvanmalik48/realm-api/internal/service"
 )
 
+// mockTokenRepo hands out copies, like the database does: the service updates the last-used
+// time in the background while tests read the tokens.
 type mockTokenRepo struct {
 	tokens map[string]*model.APIToken
 	byID   map[uuid.UUID]*model.APIToken
+	mu     sync.Mutex
 }
 
 func newMockTokenRepo() *mockTokenRepo {
@@ -30,28 +34,39 @@ func newMockTokenRepo() *mockTokenRepo {
 }
 
 func (m *mockTokenRepo) Create(ctx context.Context, token *model.APIToken) error {
-	m.tokens[token.TokenHash] = token
-	m.byID[token.ID] = token
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	stored := *token
+	m.tokens[token.TokenHash] = &stored
+	m.byID[token.ID] = &stored
 	return nil
 }
 
 func (m *mockTokenRepo) GetByHash(ctx context.Context, hash string) (*model.APIToken, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	t, ok := m.tokens[hash]
 	if !ok {
 		return nil, repository.ErrTokenNotFound
 	}
-	return t, nil
+	found := *t
+	return &found, nil
 }
 
 func (m *mockTokenRepo) GetByID(ctx context.Context, id uuid.UUID) (*model.APIToken, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	t, ok := m.byID[id]
 	if !ok {
 		return nil, repository.ErrTokenNotFound
 	}
-	return t, nil
+	found := *t
+	return &found, nil
 }
 
 func (m *mockTokenRepo) List(ctx context.Context) ([]model.APIToken, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	var list []model.APIToken
 	for _, t := range m.tokens {
 		list = append(list, *t)
@@ -60,6 +75,8 @@ func (m *mockTokenRepo) List(ctx context.Context) ([]model.APIToken, error) {
 }
 
 func (m *mockTokenRepo) Revoke(ctx context.Context, id uuid.UUID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	t, ok := m.byID[id]
 	if !ok {
 		return repository.ErrTokenNotFound
@@ -69,6 +86,8 @@ func (m *mockTokenRepo) Revoke(ctx context.Context, id uuid.UUID) error {
 }
 
 func (m *mockTokenRepo) UpdateLastUsed(ctx context.Context, id uuid.UUID) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if t, ok := m.byID[id]; ok {
 		now := time.Now().UTC()
 		t.LastUsedAt = &now
