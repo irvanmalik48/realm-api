@@ -60,6 +60,7 @@ func (s *Server) cookieName(name string) string {
 
 func (s *Server) setCookie(w http.ResponseWriter, name, value string, maxAge time.Duration) {
 	// Secure is on whenever the issuer is https; only a local http issuer turns it off.
+	// nosemgrep: go.lang.security.audit.net.cookie-missing-secure.cookie-missing-secure
 	http.SetCookie(w, &http.Cookie{ //nolint:gosec // G124: Secure follows the issuer scheme
 		Name:     s.cookieName(name),
 		Value:    value,
@@ -72,6 +73,7 @@ func (s *Server) setCookie(w http.ResponseWriter, name, value string, maxAge tim
 }
 
 func (s *Server) clearCookie(w http.ResponseWriter, name string) {
+	// nosemgrep: go.lang.security.audit.net.cookie-missing-secure.cookie-missing-secure
 	http.SetCookie(w, &http.Cookie{ //nolint:gosec // G124: Secure follows the issuer scheme
 		Name: s.cookieName(name), Value: "", Path: "/", MaxAge: -1,
 		HttpOnly: true, Secure: s.secureCookies, SameSite: http.SameSiteLaxMode,
@@ -146,6 +148,8 @@ func (s *Server) handleLoginEntry(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
+		// The host comes from configuration; only the escaped request id varies.
+		// nosemgrep: go.lang.security.injection.open-redirect.open-redirect
 		http.Redirect(w, r, s.callbackURL(req.ID), http.StatusFound)
 		return
 	}
@@ -156,6 +160,8 @@ func (s *Server) handleLoginEntry(w http.ResponseWriter, r *http.Request) {
 	}
 
 	target := s.portalURL + "/login?authRequestID=" + url.QueryEscape(req.ID.String())
+	// The host comes from configuration; only the escaped request id varies.
+	// nosemgrep: go.lang.security.injection.open-redirect.open-redirect
 	http.Redirect(w, r, target, http.StatusFound)
 }
 
@@ -462,6 +468,8 @@ func (s *Server) handleLoginComplete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.setCookie(w, ssoCookieName, value, ssoSessionTTL)
+	// The host comes from configuration; only the escaped request id varies.
+	// nosemgrep: go.lang.security.injection.open-redirect.open-redirect
 	http.Redirect(w, r, s.callbackURL(req.ID), http.StatusFound)
 }
 
