@@ -314,8 +314,9 @@ func New(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *fiber.App {
 
 	// Post Article endpoints (served to realm-reference, managed by realm-hq)
 	postsGroup := v1.Group("/posts")
-	postsGroup.Get("/", postHdlr.ListPosts)
-	postsGroup.Get("/:slug", postHdlr.GetPost)
+	readDrafts := middleware.OptionalPermission(tokenSvc, adminRepo, "posts:read", "posts:write", "posts:publish", "posts:delete")
+	postsGroup.Get("/", middleware.OptionalUserAuth(pasetoSvc), middleware.OptionalToken(tokenSvc, tokenLimiter), readDrafts, postHdlr.ListPosts)
+	postsGroup.Get("/:slug", middleware.OptionalUserAuth(pasetoSvc), middleware.OptionalToken(tokenSvc, tokenLimiter), readDrafts, postHdlr.GetPost)
 	postsGroup.Post("/", middleware.RequireTokenOrUserAuth(tokenSvc, pasetoSvc, adminRepo, tokenLimiter, "posts:write"), postHdlr.CreatePost)
 	postsGroup.Patch("/:slug", middleware.RequireTokenOrUserAuth(tokenSvc, pasetoSvc, adminRepo, tokenLimiter, "posts:write"), postHdlr.UpdatePost)
 	postsGroup.Put("/:slug", middleware.RequireTokenOrUserAuth(tokenSvc, pasetoSvc, adminRepo, tokenLimiter, "posts:write"), postHdlr.UpdatePost)
@@ -323,7 +324,8 @@ func New(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *fiber.App {
 
 	// Pastebin endpoints (Dedicated pastebin service with 7-letter slugs)
 	pastesGroup := v1.Group("/pastes")
-	pastesGroup.Get("/", middleware.OptionalUserAuth(pasetoSvc), pasteHdlr.ListPastes)
+	pastesGroup.Get("/", middleware.OptionalUserAuth(pasetoSvc), middleware.OptionalToken(tokenSvc, tokenLimiter),
+		middleware.OptionalPermission(tokenSvc, adminRepo, "pastes:read", "pastes:delete"), pasteHdlr.ListPastes)
 	pastesGroup.Post("/", pasteCreateLimiter, middleware.OptionalUserAuth(pasetoSvc), pasteHdlr.CreatePaste)
 	pastesGroup.Get("/:slug", pasteHdlr.GetPaste)
 	pastesGroup.Get("/:slug/raw", pasteHdlr.GetRawPaste)
