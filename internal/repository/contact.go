@@ -60,7 +60,7 @@ func (r *contactRepository) List(ctx context.Context, limit, offset int, search 
 
 	if search != "" {
 		whereClause = fmt.Sprintf("WHERE name ILIKE $%d OR email ILIKE $%d OR subject ILIKE $%d OR message ILIKE $%d", argIdx, argIdx, argIdx, argIdx)
-		args = append(args, "%"+search+"%")
+		args = append(args, likePattern(search))
 		argIdx++
 	}
 
@@ -96,6 +96,9 @@ func (r *contactRepository) List(ctx context.Context, limit, offset int, search 
 		}
 		submissions = append(submissions, s)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, fmt.Errorf("failed to read submissions: %w", err)
+	}
 
 	return submissions, total, nil
 }
@@ -111,4 +114,3 @@ func (r *contactRepository) Delete(ctx context.Context, id uuid.UUID) error {
 	}
 	return nil
 }
-
