@@ -44,18 +44,20 @@ func mapPasteToProto(p *model.Paste) *realmv1.Paste {
 	}
 
 	return &realmv1.Paste{
-		Id:          p.ID.String(),
-		Slug:        p.Slug,
-		Title:       p.Title,
-		Content:     p.Content,
-		Syntax:      p.Syntax,
-		Views:       int32(p.Views),
-		IsPublic:    p.IsPublic,
-		IsEncrypted: p.IsEncrypted,
-		UserId:      userIDStr,
-		ExpiresAt:   expiresAtStr,
-		CreatedAt:   p.CreatedAt.Format(time.RFC3339),
-		UpdatedAt:   p.UpdatedAt.Format(time.RFC3339),
+		Id:            p.ID.String(),
+		Slug:          p.Slug,
+		Title:         p.Title,
+		Content:       p.Content,
+		Syntax:        p.Syntax,
+		Views:         int32(p.Views),
+		IsPublic:      p.IsPublic,
+		IsEncrypted:   p.IsEncrypted,
+		UserId:        userIDStr,
+		ExpiresAt:     expiresAtStr,
+		CreatedAt:     p.CreatedAt.Format(time.RFC3339),
+		UpdatedAt:     p.UpdatedAt.Format(time.RFC3339),
+		BurnAfterRead: p.BurnAfterRead,
+		Size:          int32(p.Size),
 	}
 }
 
@@ -103,9 +105,10 @@ func (s *PasteServer) CreatePaste(ctx context.Context, req *realmv1.CreatePasteR
 	var expiresAt *time.Time
 	if req.ExpiresAt != nil && *req.ExpiresAt != "" {
 		t, err := time.Parse(time.RFC3339, *req.ExpiresAt)
-		if err == nil {
-			expiresAt = &t
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, "expires_at must be an RFC 3339 timestamp")
 		}
+		expiresAt = &t
 	}
 
 	createReq := &model.CreatePasteRequest{
@@ -117,13 +120,14 @@ func (s *PasteServer) CreatePaste(ctx context.Context, req *realmv1.CreatePasteR
 		ExpiresAt: expiresAt,
 		TTL:       req.GetTtl(),
 	}
+	if req.GetBurnAfterRead() {
+		burn := true
+		createReq.BurnAfterRead = &burn
+	}
 
 	created, err := s.pasteSvc.CreatePaste(ctx, createReq, userID)
 	if err != nil {
-		if errors.Is(err, service.ErrEmptyPasteContent) {
-			return nil, status.Error(codes.InvalidArgument, err.Error())
-		}
-		if errors.Is(err, service.ErrPasteTooLarge) {
+		if service.IsPasteInputError(err) || errors.Is(err, service.ErrPasteTooLarge) {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
 		return nil, internalStatus("Failed to create paste", err)
@@ -138,7 +142,11 @@ func (s *PasteServer) GetPaste(ctx context.Context, req *realmv1.GetPasteRequest
 		return nil, status.Error(codes.InvalidArgument, "Slug is required")
 	}
 
-	p, err := s.pasteSvc.GetPasteBySlug(ctx, slug, req.GetPassword())
+	read := s.pasteSvc.GetPasteBySlug
+	if req.GetHoldBurn() {
+		read = s.pasteSvc.PreviewPaste
+	}
+	p, err := read(ctx, slug, req.GetPassword())
 	if err != nil {
 		if errors.Is(err, repository.ErrPasteNotFound) {
 			return nil, status.Error(codes.NotFound, "Paste not found")
@@ -190,7 +198,17 @@ func (s *PasteServer) ListPastes(ctx context.Context, req *realmv1.ListPastesReq
 		userID = &id
 	}
 
-	res, err := s.pasteSvc.ListPastes(ctx, req.GetSearch(), req.GetSyntax(), req.IsPublicOnly, userID, limit, offset)
+	// Signed-in users list their own pastes. Everyone else sees public ones, unless their API
+	// token may read all of them.
+	publicOnly := req.IsPublicOnly
+	if userID == nil {
+		if err := Authorize(ctx, s.adminRepo, "pastes:read", "pastes:delete"); err != nil {
+			onlyPublic := true
+			publicOnly = &onlyPublic
+		}
+	}
+
+	res, err := s.pasteSvc.ListPastes(ctx, req.GetSearch(), req.GetSyntax(), publicOnly, userID, limit, offset)
 	if err != nil {
 		return nil, internalStatus("Failed to list pastes", err)
 	}
