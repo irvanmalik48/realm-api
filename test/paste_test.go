@@ -69,10 +69,33 @@ func (m *mockPasteRepository) GetPasteBySlug(ctx context.Context, slug string) (
 		return nil, repository.ErrPasteExpired
 	}
 	ret := *p
-	if p.BurnAfterRead {
-		delete(m.pastes, slug)
-	}
 	return &ret, nil
+}
+
+func (m *mockPasteRepository) ConsumeBurnPaste(ctx context.Context, slug string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	p, ok := m.pastes[slug]
+	if !ok || !p.BurnAfterRead {
+		return false, nil
+	}
+	delete(m.pastes, slug)
+	return true, nil
+}
+
+func (m *mockPasteRepository) DeleteExpiredBefore(ctx context.Context, cutoff time.Time) (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	var removed int64
+	for slug, p := range m.pastes {
+		if p.ExpiresAt != nil && p.ExpiresAt.Before(cutoff) {
+			delete(m.pastes, slug)
+			removed++
+		}
+	}
+	return removed, nil
 }
 
 func (m *mockPasteRepository) IncrementViews(ctx context.Context, slug string) error {
