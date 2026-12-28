@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/irvanmalik48/realm-api/internal/model"
@@ -15,18 +16,40 @@ import (
 var (
 	ErrEmptyPasteContent = errors.New("paste content cannot be empty")
 	ErrPasteTooLarge     = errors.New("paste content exceeds maximum allowed size (10MB)")
+	ErrPasteNotText      = errors.New("paste content must be valid UTF-8 text")
+	ErrPasteTitleTooLong = errors.New("paste title cannot be longer than 255 characters")
+	ErrInvalidSyntax     = errors.New("paste syntax cannot be longer than 50 characters")
+	ErrInvalidExpiry     = errors.New("invalid paste expiration: use burn, never, 10m, 1h, 1d, 7d, 30d or a future time")
 	ErrPasswordRequired  = security.ErrPasswordRequired
 	ErrInvalidPassword   = security.ErrInvalidPassword
 )
 
-const maxPasteSizeBytes = 10 * 1024 * 1024 // 10MB limit for text snippet
+const (
+	maxPasteSizeBytes   = 10 * 1024 * 1024 // 10MB limit for text snippet
+	maxPasteTitleLength = 255              // pastes.title column
+	maxPasteSyntaxLen   = 50               // pastes.syntax column
+
+	// Expired pastes stay for a while so their links answer "expired" instead of "not found".
+	expiredPasteRetention = 7 * 24 * time.Hour
+)
+
+// IsPasteInputError reports whether err means the caller sent an invalid paste.
+func IsPasteInputError(err error) bool {
+	return errors.Is(err, ErrEmptyPasteContent) || errors.Is(err, ErrPasteNotText) ||
+		errors.Is(err, ErrPasteTitleTooLong) || errors.Is(err, ErrInvalidSyntax) || errors.Is(err, ErrInvalidExpiry)
+}
 
 type PasteService interface {
 	CreatePaste(ctx context.Context, req *model.CreatePasteRequest, userID *uuid.UUID) (*model.Paste, error)
 	GetPasteBySlug(ctx context.Context, slug string, password string) (*model.Paste, error)
+	// PreviewPaste is GetPasteBySlug, except that a burn-after-read paste comes back without
+	// its content and stays readable. Pages use it to ask before the only view is spent.
+	PreviewPaste(ctx context.Context, slug string, password string) (*model.Paste, error)
 	GetRawContent(ctx context.Context, slug string, password string) (string, error)
 	ListPastes(ctx context.Context, search, syntax string, isPublicOnly *bool, userID *uuid.UUID, limit, offset int) (*model.PastesListResponse, error)
 	DeletePaste(ctx context.Context, slug string) error
+	// PurgeExpired deletes pastes whose expiration passed more than a week ago.
+	PurgeExpired(ctx context.Context) (int64, error)
 }
 
 const (
@@ -65,10 +88,10 @@ func (s *pasteService) incrementViewsAsync(ctx context.Context, slug string) {
 	}(context.WithoutCancel(ctx))
 }
 
-func parseTTL(ttl string) *time.Time {
+func parseTTL(ttl string) (*time.Time, error) {
 	ttl = strings.TrimSpace(strings.ToLower(ttl))
-	if ttl == "" || ttl == "never" || ttl == "0" {
-		return nil
+	if ttl == "" || ttl == "never" || ttl == "0" || ttl == "burn" {
+		return nil, nil
 	}
 
 	var d time.Duration
@@ -87,15 +110,14 @@ func parseTTL(ttl string) *time.Time {
 		d = 365 * 24 * time.Hour
 	default:
 		parsed, err := time.ParseDuration(ttl)
-		if err == nil && parsed > 0 {
-			d = parsed
-		} else {
-			return nil
+		if err != nil || parsed <= 0 {
+			return nil, ErrInvalidExpiry
 		}
+		d = parsed
 	}
 
 	exp := time.Now().Add(d)
-	return &exp
+	return &exp, nil
 }
 
 func (s *pasteService) CreatePaste(ctx context.Context, req *model.CreatePasteRequest, userID *uuid.UUID) (*model.Paste, error) {
@@ -106,13 +128,23 @@ func (s *pasteService) CreatePaste(ctx context.Context, req *model.CreatePasteRe
 	if len(content) > maxPasteSizeBytes {
 		return nil, ErrPasteTooLarge
 	}
+	// PostgreSQL text columns reject invalid UTF-8 and NUL bytes
+	if !utf8.ValidString(content) || strings.ContainsRune(content, 0) {
+		return nil, ErrPasteNotText
+	}
 
 	syntax := strings.ToLower(strings.TrimSpace(req.Syntax))
 	if syntax == "" {
 		syntax = "plaintext"
 	}
+	if utf8.RuneCountInString(syntax) > maxPasteSyntaxLen {
+		return nil, ErrInvalidSyntax
+	}
 
 	title := strings.TrimSpace(req.Title)
+	if utf8.RuneCountInString(title) > maxPasteTitleLength {
+		return nil, ErrPasteTitleTooLong
+	}
 
 	isPublic := true
 	if req.IsPublic != nil {
@@ -121,9 +153,15 @@ func (s *pasteService) CreatePaste(ctx context.Context, req *model.CreatePasteRe
 
 	var expiresAt *time.Time
 	if req.ExpiresAt != nil && !req.ExpiresAt.IsZero() {
+		if req.ExpiresAt.Before(time.Now()) {
+			return nil, ErrInvalidExpiry
+		}
 		expiresAt = req.ExpiresAt
-	} else if req.TTL != "" {
-		expiresAt = parseTTL(req.TTL)
+	} else {
+		var err error
+		if expiresAt, err = parseTTL(req.TTL); err != nil {
+			return nil, err
+		}
 	}
 
 	isEncrypted := false
@@ -164,11 +202,23 @@ func (s *pasteService) CreatePaste(ctx context.Context, req *model.CreatePasteRe
 	if isEncrypted {
 		created.Content = content
 	}
+	created.Size = len(content)
 
 	return created, nil
 }
 
 func (s *pasteService) GetPasteBySlug(ctx context.Context, slug string, password string) (*model.Paste, error) {
+	return s.readPaste(ctx, slug, password, false)
+}
+
+func (s *pasteService) PreviewPaste(ctx context.Context, slug string, password string) (*model.Paste, error) {
+	return s.readPaste(ctx, slug, password, true)
+}
+
+// readPaste loads and, given a password, decrypts a paste. A burn-after-read paste is only
+// consumed once its content is actually handed over: a locked view or a wrong password
+// leaves it in place.
+func (s *pasteService) readPaste(ctx context.Context, slug, password string, holdBurn bool) (*model.Paste, error) {
 	slug = strings.TrimSpace(slug)
 	if slug == "" {
 		return nil, repository.ErrPasteNotFound
@@ -178,13 +228,20 @@ func (s *pasteService) GetPasteBySlug(ctx context.Context, slug string, password
 	if err != nil {
 		return nil, err
 	}
+	p.Size = len(p.Content)
+
+	if holdBurn && p.BurnAfterRead {
+		p.Content = ""
+		return p, nil
+	}
 
 	if p.IsEncrypted {
+		// Creation trims the password, so reading has to as well
+		password = strings.TrimSpace(password)
 		if password == "" {
 			// Password not supplied: return empty content to signal lock without exposing raw ciphertext
-			lockedPaste := *p
-			lockedPaste.Content = ""
-			return &lockedPaste, nil
+			p.Content = ""
+			return p, nil
 		}
 
 		decrypted, err := security.DecryptPaste(p.Content, password)
@@ -192,41 +249,38 @@ func (s *pasteService) GetPasteBySlug(ctx context.Context, slug string, password
 			return nil, err
 		}
 		p.Content = decrypted
+		p.Size = len(decrypted)
 	}
 
-	// Increment view count asynchronously
-	s.incrementViewsAsync(ctx, slug)
+	if p.BurnAfterRead {
+		consumed, err := s.repo.ConsumeBurnPaste(ctx, slug)
+		if err != nil {
+			return nil, err
+		}
+		if !consumed {
+			// Another reader got here first
+			return nil, repository.ErrPasteNotFound
+		}
+		return p, nil
+	}
 
+	s.incrementViewsAsync(ctx, slug)
 	return p, nil
 }
 
 func (s *pasteService) GetRawContent(ctx context.Context, slug string, password string) (string, error) {
-	slug = strings.TrimSpace(slug)
-	if slug == "" {
-		return "", repository.ErrPasteNotFound
-	}
-
-	p, err := s.repo.GetPasteBySlug(ctx, slug)
+	p, err := s.readPaste(ctx, slug, password, false)
 	if err != nil {
 		return "", err
 	}
-
-	content := p.Content
-	if p.IsEncrypted {
-		if password == "" {
-			return "", ErrPasswordRequired
-		}
-		decrypted, err := security.DecryptPaste(p.Content, password)
-		if err != nil {
-			return "", err
-		}
-		content = decrypted
+	if p.IsEncrypted && strings.TrimSpace(password) == "" {
+		return "", ErrPasswordRequired
 	}
+	return p.Content, nil
+}
 
-	// Increment view count asynchronously
-	s.incrementViewsAsync(ctx, slug)
-
-	return content, nil
+func (s *pasteService) PurgeExpired(ctx context.Context) (int64, error) {
+	return s.repo.DeleteExpiredBefore(ctx, time.Now().Add(-expiredPasteRetention))
 }
 
 func (s *pasteService) ListPastes(ctx context.Context, search, syntax string, isPublicOnly *bool, userID *uuid.UUID, limit, offset int) (*model.PastesListResponse, error) {
