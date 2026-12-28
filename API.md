@@ -680,14 +680,14 @@ Fetches an image from a URL, validates it against SSRF attacks, computes image d
 Dedicated pastebin service featuring 7-letter alphanumeric slugs, optional expiration, and modern password protection powered by **Argon2id (RFC 9106)** key derivation and **XChaCha20-Poly1305** authenticated encryption with associated data (AEAD).
 
 ### `GET /v1/pastes`
-Lists public paste snippets with optional filtering.
+Lists public paste snippets with optional filtering. Unlisted pastes are only included for their author (`?user_id=<own id>`) and for callers with `pastes:read` or `pastes:delete`.
 
 - **Query Parameters**:
   - `search` (string): Search filter matching title or slug.
   - `syntax` (string): Filter by language (e.g. `javascript`, `go`, `markdown`).
   - `public` (boolean): Filter by public indexation.
   - `user_id` (uuid): Filter by creator user UUID.
-  - `limit` (integer, default `50`): Max results (max `100`).
+  - `limit` (integer, default `50`): Max results (max `200`).
   - `offset` (integer, default `0`): Pagination offset.
 - **Response (`200 OK`)**:
   ```json
@@ -745,7 +745,8 @@ Fetches paste metadata and content.
 - If the paste is encrypted and no password is provided, returns metadata with `content: ""` and `is_encrypted: true`.
 - Supply password via header `X-Paste-Password: <passphrase>` or query `?password=<passphrase>`.
 - Returns `401 Unauthorized` if an incorrect password is provided.
-- Returns `410 Gone` if the paste has expired.
+- Returns `410 Gone` if the paste has expired. Expired pastes are deleted after a week and then return `404`.
+- Burn-after-read pastes are deleted once their content is returned. `HEAD` requests, locked views and wrong passwords leave them in place, and `?hold_burn=true` returns them without `content` so a page can ask first.
 
 ### `GET /v1/pastes/:slug/raw`
 Returns raw plaintext with `Content-Type: text/plain; charset=utf-8` and `X-Content-Type-Options: nosniff`.
