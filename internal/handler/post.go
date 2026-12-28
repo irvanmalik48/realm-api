@@ -36,6 +36,12 @@ func (h *PostHandler) ListPosts(c *fiber.Ctx) error {
 		isPublishedOnly = &val
 	}
 
+	// Drafts are only for staff who work on posts
+	if !canReadPrivate(c) {
+		publishedOnly := true
+		isPublishedOnly = &publishedOnly
+	}
+
 	res, err := h.svc.ListPosts(c.Context(), isPublishedOnly, tag, search, limit, offset)
 	if err != nil {
 		log.Printf("[Posts] ListPosts error: %v\n", err)
@@ -51,8 +57,8 @@ func (h *PostHandler) GetPost(c *fiber.Ctx) error {
 		return ErrorResponse(c, "Post slug is required", http.StatusBadRequest)
 	}
 
-	// If query param include_drafts is true and user is authenticated admin, allow drafts
-	isPublishedOnly := c.Query("include_drafts") != "true"
+	// Drafts need include_drafts=true and staff access to posts
+	isPublishedOnly := c.Query("include_drafts") != "true" || !canReadPrivate(c)
 
 	post, err := h.svc.GetPostBySlug(c.Context(), slug, isPublishedOnly)
 	if err != nil {
