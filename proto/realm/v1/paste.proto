@@ -32,6 +32,8 @@ message Paste {
   optional string expires_at = 10;
   string created_at = 11;
   string updated_at = 12;
+  bool burn_after_read = 13;
+  int32 size = 14;
 }
 
 message CreatePasteRequest {
@@ -42,11 +44,14 @@ message CreatePasteRequest {
   optional bool is_public = 5;
   optional string expires_at = 6;
   optional string ttl = 7;
+  bool burn_after_read = 8;
 }
 
 message GetPasteRequest {
   string slug = 1;
   optional string password = 2;
+  // Return burn-after-read pastes without content instead of consuming them.
+  bool hold_burn = 3;
 }
 
 message GetRawPasteRequest {
