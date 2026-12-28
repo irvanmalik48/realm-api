@@ -167,6 +167,8 @@ type Paste struct {
 	ExpiresAt     *string                `protobuf:"bytes,10,opt,name=expires_at,json=expiresAt,proto3,oneof" json:"expires_at,omitempty"`
 	CreatedAt     string                 `protobuf:"bytes,11,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
 	UpdatedAt     string                 `protobuf:"bytes,12,opt,name=updated_at,json=updatedAt,proto3" json:"updated_at,omitempty"`
+	BurnAfterRead bool                   `protobuf:"varint,13,opt,name=burn_after_read,json=burnAfterRead,proto3" json:"burn_after_read,omitempty"`
+	Size          int32                  `protobuf:"varint,14,opt,name=size,proto3" json:"size,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -285,6 +287,20 @@ func (x *Paste) GetUpdatedAt() string {
 	return ""
 }
 
+func (x *Paste) GetBurnAfterRead() bool {
+	if x != nil {
+		return x.BurnAfterRead
+	}
+	return false
+}
+
+func (x *Paste) GetSize() int32 {
+	if x != nil {
+		return x.Size
+	}
+	return 0
+}
+
 type CreatePasteRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Content       string                 `protobuf:"bytes,1,opt,name=content,proto3" json:"content,omitempty"`
@@ -294,6 +310,7 @@ type CreatePasteRequest struct {
 	IsPublic      *bool                  `protobuf:"varint,5,opt,name=is_public,json=isPublic,proto3,oneof" json:"is_public,omitempty"`
 	ExpiresAt     *string                `protobuf:"bytes,6,opt,name=expires_at,json=expiresAt,proto3,oneof" json:"expires_at,omitempty"`
 	Ttl           *string                `protobuf:"bytes,7,opt,name=ttl,proto3,oneof" json:"ttl,omitempty"`
+	BurnAfterRead bool                   `protobuf:"varint,8,opt,name=burn_after_read,json=burnAfterRead,proto3" json:"burn_after_read,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -377,10 +394,19 @@ func (x *CreatePasteRequest) GetTtl() string {
 	return ""
 }
 
+func (x *CreatePasteRequest) GetBurnAfterRead() bool {
+	if x != nil {
+		return x.BurnAfterRead
+	}
+	return false
+}
+
 type GetPasteRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Slug          string                 `protobuf:"bytes,1,opt,name=slug,proto3" json:"slug,omitempty"`
-	Password      *string                `protobuf:"bytes,2,opt,name=password,proto3,oneof" json:"password,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Slug     string                 `protobuf:"bytes,1,opt,name=slug,proto3" json:"slug,omitempty"`
+	Password *string                `protobuf:"bytes,2,opt,name=password,proto3,oneof" json:"password,omitempty"`
+	// Return burn-after-read pastes without content instead of consuming them.
+	HoldBurn      bool `protobuf:"varint,3,opt,name=hold_burn,json=holdBurn,proto3" json:"hold_burn,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -427,6 +453,13 @@ func (x *GetPasteRequest) GetPassword() string {
 		return *x.Password
 	}
 	return ""
+}
+
+func (x *GetPasteRequest) GetHoldBurn() bool {
+	if x != nil {
+		return x.HoldBurn
+	}
+	return false
 }
 
 type GetRawPasteRequest struct {
@@ -773,7 +806,7 @@ const file_realm_v1_paste_proto_rawDesc = "" +
 	"updated_at\x18\f \x01(\tR\tupdatedAtB\n" +
 	"\n" +
 	"\b_user_idB\r\n" +
-	"\v_expires_at\"\xe4\x02\n" +
+	"\v_expires_at\"\xa0\x03\n" +
 	"\x05Paste\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04slug\x18\x02 \x01(\tR\x04slug\x12\x14\n" +
@@ -790,10 +823,12 @@ const file_realm_v1_paste_proto_rawDesc = "" +
 	"\n" +
 	"created_at\x18\v \x01(\tR\tcreatedAt\x12\x1d\n" +
 	"\n" +
-	"updated_at\x18\f \x01(\tR\tupdatedAtB\n" +
+	"updated_at\x18\f \x01(\tR\tupdatedAt\x12&\n" +
+	"\x0fburn_after_read\x18\r \x01(\bR\rburnAfterRead\x12\x12\n" +
+	"\x04size\x18\x0e \x01(\x05R\x04sizeB\n" +
 	"\n" +
 	"\b_user_idB\r\n" +
-	"\v_expires_at\"\x8c\x02\n" +
+	"\v_expires_at\"\xb4\x02\n" +
 	"\x12CreatePasteRequest\x12\x18\n" +
 	"\acontent\x18\x01 \x01(\tR\acontent\x12\x14\n" +
 	"\x05title\x18\x02 \x01(\tR\x05title\x12\x16\n" +
@@ -802,15 +837,17 @@ const file_realm_v1_paste_proto_rawDesc = "" +
 	"\tis_public\x18\x05 \x01(\bH\x01R\bisPublic\x88\x01\x01\x12\"\n" +
 	"\n" +
 	"expires_at\x18\x06 \x01(\tH\x02R\texpiresAt\x88\x01\x01\x12\x15\n" +
-	"\x03ttl\x18\a \x01(\tH\x03R\x03ttl\x88\x01\x01B\v\n" +
+	"\x03ttl\x18\a \x01(\tH\x03R\x03ttl\x88\x01\x01\x12&\n" +
+	"\x0fburn_after_read\x18\b \x01(\bR\rburnAfterReadB\v\n" +
 	"\t_passwordB\f\n" +
 	"\n" +
 	"_is_publicB\r\n" +
 	"\v_expires_atB\x06\n" +
-	"\x04_ttl\"S\n" +
+	"\x04_ttl\"p\n" +
 	"\x0fGetPasteRequest\x12\x12\n" +
 	"\x04slug\x18\x01 \x01(\tR\x04slug\x12\x1f\n" +
-	"\bpassword\x18\x02 \x01(\tH\x00R\bpassword\x88\x01\x01B\v\n" +
+	"\bpassword\x18\x02 \x01(\tH\x00R\bpassword\x88\x01\x01\x12\x1b\n" +
+	"\thold_burn\x18\x03 \x01(\bR\bholdBurnB\v\n" +
 	"\t_password\"V\n" +
 	"\x12GetRawPasteRequest\x12\x12\n" +
 	"\x04slug\x18\x01 \x01(\tR\x04slug\x12\x1f\n" +
