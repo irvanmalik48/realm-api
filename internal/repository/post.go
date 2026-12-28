@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/irvanmalik48/realm-api/internal/database"
 	"github.com/irvanmalik48/realm-api/internal/model"
+	"github.com/jackc/pgx/v5"
 )
 
 var ErrPostNotFound = errors.New("post not found")
@@ -56,7 +56,7 @@ func (r *postRepository) ListPosts(ctx context.Context, isPublishedOnly *bool, t
 
 	if search != "" {
 		conditions = append(conditions, fmt.Sprintf("(title ILIKE $%d OR description ILIKE $%d OR slug ILIKE $%d)", argIdx, argIdx, argIdx))
-		args = append(args, "%"+search+"%")
+		args = append(args, likePattern(search))
 		argIdx++
 	}
 
@@ -104,6 +104,9 @@ func (r *postRepository) ListPosts(ctx context.Context, isPublishedOnly *bool, t
 			p.Tags = []string{}
 		}
 		posts = append(posts, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("failed to read posts: %w", err)
 	}
 
 	return &model.PostsListResponse{
