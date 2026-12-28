@@ -31,7 +31,7 @@ func TestPasteRepositoryIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(db.Close) // runs after the row cleanups below
 
 	repo := repository.NewPasteRepository(db)
 	svc := service.NewPasteService(repo)
@@ -63,7 +63,7 @@ func TestPasteRepositoryIntegration(t *testing.T) {
 	t.Run("search is literal", func(t *testing.T) {
 		create(model.CreatePasteRequest{Content: "x", Title: marker + " 100% done_now"})
 		create(model.CreatePasteRequest{Content: "x", Title: marker + " 100 done now"})
-		for search, want := range map[string]int{marker: 2, marker + " 100%": 1, "done_now": 1, `\`: 0} {
+		for search, want := range map[string]int{marker: 2, marker + " 100%": 1, marker + " 100% done_now": 1, marker + "_": 0, `\`: 0} {
 			res, err := svc.ListPastes(ctx, search, "", nil, nil, 50, 0)
 			if err != nil {
 				t.Fatal(err)
