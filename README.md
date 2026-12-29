@@ -108,7 +108,7 @@ The HTTP service will listen on `http://localhost:8080` and the gRPC service on 
 | `SMTP_PASS` | `""` | SMTP password |
 | `OIDC_ISSUER` | `""` | Public base URL of this API; setting it turns on the OpenID Connect provider |
 | `OIDC_SECRET` | `""` | 32-byte hexadecimal key that seals signing keys and access tokens (required with `OIDC_ISSUER` in production) |
-| `PORTAL_URL` | `http://localhost:3002` | realm-portal base URL, where the provider sends users to sign in |
+| `PORTAL_URL` | `http://localhost:3002` | realm-portal base URL, where the provider sends users to sign in and where linking Google or GitHub returns to |
 | `PORTAL_CLIENT_ID` | `realm-portal` | OIDC client id the portal authenticates as when calling the login API |
 
 ---
@@ -128,6 +128,7 @@ The HTTP service will listen on `http://localhost:8080` and the gRPC service on 
 - `POST /v1/auth/login`: Sign in with email or username and password.
 - `GET /v1/auth/me`: Get profile details for the authenticated user.
 - `PATCH /v1/auth/profile`: Update user profile (name, avatar, username).
+- `POST /v1/auth/avatar`: Upload a profile picture.
 - `GET /v1/auth/google`: Initiate Google OAuth flow.
 - `GET /v1/auth/github`: Initiate GitHub OAuth flow.
 - `POST /v1/auth/2fa/setup`: Generate a new TOTP 2FA secret and QR code.
