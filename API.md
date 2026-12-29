@@ -357,6 +357,16 @@ Updates profile information (Full Name and/or Avatar URL) for the currently auth
 
 ---
 
+#### `POST /v1/auth/avatar`
+Stores an image and sets it as the caller's profile picture. Unlike `POST /v1/storage/upload`, it needs no permission.
+
+- **Authentication**: Required.
+- **Request Body**: `multipart/form-data` with a `file` field: PNG, JPEG, GIF or WebP, at most 2 MB and 4096x4096 pixels.
+- **Rate limit**: 10 uploads per 10 minutes for each account.
+- **Response (`200 OK`)**: Same shape as `PATCH /v1/auth/profile`.
+
+---
+
 #### `POST /v1/auth/password`
 Sets an initial password for OAuth-registered users or changes an existing password.
 
@@ -406,7 +416,7 @@ Query parameters accepted by both start endpoints:
 | Parameter | Description |
 |---|---|
 | `oidc` | Id of a single sign-on request. The callback then finishes that request instead of issuing a PASETO session; accounts with 2FA continue at realm-portal's code step. realm-portal builds these links. |
-| `link` | Ticket from `POST /v1/auth/oauth/link-ticket`, to connect the provider to the signed-in account. |
+| `link` | Ticket from `POST /v1/auth/oauth/link-ticket`, to connect the provider to the signed-in account. The callback then returns to `PORTAL_URL/account` with `linked=<provider>` or `error=<code>`. |
 | `nonce` | Browser-held value that binds the legacy exchange code to the browser that started the flow. |
 
 The callback URLs are the same in every mode, so the redirect URIs registered with Google and GitHub do not change.
