@@ -26,8 +26,9 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
 # Final runtime stage
 FROM alpine:3.25
 
-# Install certificates for HTTPS requests, tzdata, and su-exec for privilege dropping
-RUN apk add --no-cache ca-certificates tzdata su-exec && \
+# Install pending security updates, certificates for HTTPS requests, tzdata, and su-exec for privilege dropping
+RUN apk upgrade --no-cache && \
+    apk add --no-cache ca-certificates tzdata su-exec && \
     addgroup -g 1000 -S appgroup && \
     adduser -u 1000 -S appuser -G appgroup && \
     mkdir -p /data/storage /app && \
