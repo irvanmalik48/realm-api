@@ -444,6 +444,7 @@ paths:
   /v1/auth/password:
     post:
       summary: Set or change account password
+      description: Ends every other login of the user, single sign-on sessions and their tokens included. The calling session stays signed in.
       operationId: setAccountPassword
       tags:
         - Authentication
