@@ -1,5 +1,5 @@
 # Build stage
-FROM golang:alpine AS builder
+FROM golang:1.26-alpine AS builder
 
 # Install build dependencies & SSL certs
 RUN apk add --no-cache ca-certificates git tzdata
@@ -24,7 +24,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
     -o /bin/token ./cmd/token
 
 # Final runtime stage
-FROM alpine:3.21
+FROM alpine:3.25
 
 # Install certificates for HTTPS requests, tzdata, and su-exec for privilege dropping
 RUN apk add --no-cache ca-certificates tzdata su-exec && \
