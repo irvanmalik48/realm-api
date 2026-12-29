@@ -20,6 +20,7 @@ import (
 
 	"github.com/HugoSmits86/nativewebp"
 	"github.com/bbrks/go-blurhash"
+	"github.com/irvanmalik48/realm-api/internal/security"
 	"golang.org/x/image/draw"
 )
 
@@ -32,6 +33,8 @@ var (
 	ErrInvalidURL       = errors.New("invalid image URL")
 	ErrSSRFForbidden    = errors.New("access to private, local, or loopback network addresses is forbidden")
 	ErrFetchImageFailed = errors.New("failed to fetch image from URL")
+	// ErrFetchBusy is returned when too many images are being fetched already.
+	ErrFetchBusy = errors.New("too many images are being processed; please try again in a moment")
 )
 
 // ImageMetadata represents the analyzed properties of an image formatted for Next/Image compatibility.
@@ -48,22 +51,13 @@ type ImageMetadata struct {
 	BlurHeight  int     `json:"blurHeight,omitempty"`
 }
 
-// isPrivateOrLocalIP checks whether an IP address is private, loopback, link-local, or unspecified.
+// isPrivateOrLocalIP reports whether an address must not be fetched from.
 func isPrivateOrLocalIP(ip net.IP) bool {
-	if ip == nil {
-		return true
-	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
-		return true
-	}
-	// Also check IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1)
-	if ip4 := ip.To4(); ip4 != nil {
-		if ip4.IsLoopback() || ip4.IsPrivate() || ip4.IsLinkLocalUnicast() || ip4.IsLinkLocalMulticast() || ip4.IsUnspecified() {
-			return true
-		}
-	}
-	return false
+	return security.IsPrivateIP(ip)
 }
+
+// fetchSlots bounds parallel fetches, each of which holds up to MaxFetchImageSize.
+var fetchSlots = make(chan struct{}, 8)
 
 // ValidateImageURL validates the URL scheme, host, and guards against SSRF.
 func ValidateImageURL(rawURL string) (*url.URL, error) {
@@ -87,15 +81,22 @@ func ValidateImageURL(rawURL string) (*url.URL, error) {
 		return nil, fmt.Errorf("%w: missing hostname", ErrInvalidURL)
 	}
 
+	// Other ports would turn this into a port scanner
+	if port := parsed.Port(); port != "" && port != "80" && port != "443" {
+		return nil, fmt.Errorf("%w: only ports 80 and 443 are supported", ErrInvalidURL)
+	}
+
 	// Resolve host IPs to guard against internal/private infrastructure probing (SSRF)
-	ips, err := net.LookupIP(hostname)
+	resolveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIP(resolveCtx, "ip", hostname)
 	if err != nil {
-		return nil, fmt.Errorf("failed to resolve host %q: %w", hostname, err)
+		return nil, fmt.Errorf("%w: the host could not be found", ErrInvalidURL)
 	}
 
 	for _, ip := range ips {
 		if isPrivateOrLocalIP(ip) {
-			return nil, fmt.Errorf("%w: host %q resolves to restricted IP %s", ErrSSRFForbidden, hostname, ip.String())
+			return nil, ErrSSRFForbidden
 		}
 	}
 
@@ -161,6 +162,15 @@ func newImageFetchClient() *http.Client {
 
 // FetchAndProcessImage downloads an image safely and computes its metadata, blurhash, and blurDataURL.
 func FetchAndProcessImage(ctx context.Context, targetURL string) (*ImageMetadata, error) {
+	ctx, cancel := context.WithTimeout(ctx, FetchTimeout)
+	defer cancel()
+	select {
+	case fetchSlots <- struct{}{}:
+		defer func() { <-fetchSlots }()
+	case <-ctx.Done():
+		return nil, ErrFetchBusy
+	}
+
 	parsedURL, err := ValidateImageURL(targetURL)
 	if err != nil {
 		return nil, err
@@ -190,7 +200,7 @@ func FetchAndProcessImage(ctx context.Context, targetURL string) (*ImageMetadata
 		return nil, fmt.Errorf("failed to read image body: %w", err)
 	}
 	if int64(len(data)) > MaxFetchImageSize {
-		return nil, fmt.Errorf("image exceeds maximum allowed size of %d bytes", MaxFetchImageSize)
+		return nil, fmt.Errorf("%w: more than %d bytes", ErrImageTooLarge, MaxFetchImageSize)
 	}
 
 	return ProcessImageBuffer(data, targetURL)
@@ -215,6 +225,8 @@ func ProcessImageBuffer(data []byte, srcURL string) (*ImageMetadata, error) {
 	if cfg.Width > MaxImageDimension || cfg.Height > MaxImageDimension || (cfg.Width*cfg.Height) > MaxImagePixels {
 		return nil, fmt.Errorf("%w: %dx%d", ErrImageTooLarge, cfg.Width, cfg.Height)
 	}
+
+	defer holdImageSlot()()
 
 	// 2. Decode pixels now that safety limits have passed
 	img, detectedFormat, err := image.Decode(bytes.NewReader(data))
