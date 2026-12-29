@@ -97,6 +97,8 @@ type AuthHandler struct {
 // over to when they were started for a single sign-on request.
 type UpstreamSignIn interface {
 	UpstreamLoginRedirect(ctx context.Context, authRequestID string, user *model.User, provider string) (string, error)
+	// WantsFreshSignIn reports whether the app asked for a new sign-in, not an existing one.
+	WantsFreshSignIn(ctx context.Context, authRequestID string) bool
 	PortalLoginURL(authRequestID, step, errCode string) string
 }
 
@@ -431,7 +433,7 @@ func randomState() (string, error) {
 }
 
 // startOAuth sets the state, link and nonce cookies and redirects to the provider.
-func (h *AuthHandler) startOAuth(c *fiber.Ctx, provider string, authURL func(state string) string) error {
+func (h *AuthHandler) startOAuth(c *fiber.Ctx, provider string, authURL func(state string, pickAccount bool) string) error {
 	state, err := randomState()
 	if err != nil {
 		return internalError(c, "generate oauth state", err)
@@ -471,7 +473,7 @@ func (h *AuthHandler) startOAuth(c *fiber.Ctx, provider string, authURL func(sta
 	h.setTempCookie(c, "oauth_nonce_"+provider, nonce)
 	h.setTempCookie(c, "oauth_state_"+provider, state)
 
-	target := authURL(state)
+	target := authURL(state, ssoRequest != "" && h.sso.WantsFreshSignIn(c.Context(), ssoRequest))
 	if target == "" {
 		return ErrorResponse(c, "OAuth provider is not configured on this server", http.StatusNotImplemented)
 	}
