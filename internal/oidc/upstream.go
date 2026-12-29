@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/irvanmalik48/realm-api/internal/model"
+	"github.com/zitadel/oidc/v3/pkg/oidc"
 )
 
 // Upstream identity providers (Google, GitHub) reuse realm-api's existing OAuth callbacks.
@@ -35,6 +36,13 @@ func (s *Server) PortalLoginURL(authRequestID, step, errCode string) string {
 // UpstreamProviders lists the providers the portal may offer.
 func (s *Server) UpstreamProviders() []string {
 	return s.upstreamProviders
+}
+
+// WantsFreshSignIn reports whether the app asked for a new sign-in with prompt or max_age.
+func (s *Server) WantsFreshSignIn(ctx context.Context, authRequestID string) bool {
+	req, err := s.storage.authRequestByID(ctx, authRequestID)
+	return err == nil && (req.MaxAge != nil || slices.Contains(req.Prompt, oidc.PromptLogin) ||
+		slices.Contains(req.Prompt, oidc.PromptSelectAccount))
 }
 
 // UpstreamLoginRedirect records a provider login for an open sign-in request and returns
