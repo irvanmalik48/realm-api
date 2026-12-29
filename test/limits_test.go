@@ -317,6 +317,12 @@ func TestContactIgnoresClaimedAddress(t *testing.T) {
 	}
 }
 
+// frozenLimiter never refills, so slow password hashing does not change what a test counts.
+func frozenLimiter() *ratelimit.Limiter {
+	start := time.Now()
+	return ratelimit.NewWithClock(func() time.Time { return start })
+}
+
 func from(addr string) context.Context {
 	return clientip.NewContext(context.Background(), clientip.Client{Addr: clientip.ParsePeer(addr + ":1")})
 }
@@ -324,7 +330,7 @@ func from(addr string) context.Context {
 // TestPastePasswordGuesses checks that guessing is limited for each caller alone, so nobody
 // can lock others out, and that wrong guesses do not use up a burn-after-read paste.
 func TestPastePasswordGuesses(t *testing.T) {
-	limiter := ratelimit.New()
+	limiter := frozenLimiter()
 	t.Cleanup(limiter.Close)
 	svc := service.NewPasteService(newMockPasteRepository(), limiter)
 	password, burn := "open sesame", true
@@ -348,7 +354,7 @@ func TestPastePasswordGuesses(t *testing.T) {
 
 // TestPasswordGuessesDoNotLockOthersOut checks the sign-in limit and that a success is free.
 func TestPasswordGuessesDoNotLockOthersOut(t *testing.T) {
-	limiter := ratelimit.New()
+	limiter := frozenLimiter()
 	t.Cleanup(limiter.Close)
 	paseto, _ := auth.NewPasetoService("707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f")
 	svc := service.NewAuthService(newMockUserRepo(), paseto, service.NewLoginGuard(limiter))
