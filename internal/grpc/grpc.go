@@ -8,12 +8,14 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/irvanmalik48/realm-api/internal/auth"
+	"github.com/irvanmalik48/realm-api/internal/clientip"
 	"github.com/irvanmalik48/realm-api/internal/config"
 	"github.com/irvanmalik48/realm-api/internal/database"
 	"github.com/irvanmalik48/realm-api/internal/grpc/interceptors"
 	grpcServer "github.com/irvanmalik48/realm-api/internal/grpc/server"
 	"github.com/irvanmalik48/realm-api/internal/oidc"
 	"github.com/irvanmalik48/realm-api/internal/queue"
+	"github.com/irvanmalik48/realm-api/internal/ratelimit"
 	"github.com/irvanmalik48/realm-api/internal/repository"
 	"github.com/irvanmalik48/realm-api/internal/service"
 	"github.com/irvanmalik48/realm-api/internal/storage"
@@ -22,6 +24,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/reflection"
 )
 
@@ -35,23 +38,38 @@ type ServerDeps struct {
 	PasteRepo     repository.PasteRepository
 	Paseto        auth.PasetoService
 	OIDC          *oidc.Server
+	// Limiter, Clients and LoginGuard should be the ones REST uses, so both count together.
+	Limiter    *ratelimit.Limiter
+	Clients    *clientip.Resolver
+	LoginGuard *service.LoginGuard
 }
+
+const (
+	maxStreamsPerConnection = 250
+	connectionTimeout       = 20 * time.Second
+	idleConnectionTimeout   = 5 * time.Minute
+	unaryTimeout            = time.Minute
+	// maxStreamAge ends streams that would otherwise stay open for ever; clients reconnect.
+	maxStreamAge = 30 * time.Minute
+)
 
 var (
 	fallbackAuthOnce    sync.Once
 	fallbackTokenCache  *auth.TokenCache
 	fallbackRateLimiter *auth.TokenRateLimiter
+	fallbackLimiter     *ratelimit.Limiter
 )
 
 // sharedFallbackAuth lazily builds one process-wide cache and limiter for callers that do not
 // inject their own. *grpc.Server has no stop hook to close per-server instances, so sharing them
 // keeps repeated NewServer calls (e.g. in tests) from each leaking two cleanup goroutines.
-func sharedFallbackAuth() (*auth.TokenCache, *auth.TokenRateLimiter) {
+func sharedFallbackAuth() (*auth.TokenCache, *auth.TokenRateLimiter, *ratelimit.Limiter) {
 	fallbackAuthOnce.Do(func() {
 		fallbackTokenCache = auth.NewTokenCache(5 * time.Minute)
 		fallbackRateLimiter = auth.NewTokenRateLimiter()
+		fallbackLimiter = ratelimit.New()
 	})
-	return fallbackTokenCache, fallbackRateLimiter
+	return fallbackTokenCache, fallbackRateLimiter, fallbackLimiter
 }
 
 // NewServer creates and configures a new gRPC server with all services and interceptors registered.
@@ -108,14 +126,30 @@ func NewServer(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *grpc.S
 		}
 	}
 
-	if tokenCache == nil || tokenLimiter == nil {
-		fallbackCache, fallbackLimiter := sharedFallbackAuth()
+	var shared ServerDeps
+	if len(deps) > 0 && deps[0] != nil {
+		shared = *deps[0]
+	}
+	limiter := shared.Limiter
+	if tokenCache == nil || tokenLimiter == nil || limiter == nil {
+		fallbackCache, fallbackTokens, fallbackLimits := sharedFallbackAuth()
+		if limiter == nil {
+			limiter = fallbackLimits
+		}
 		if tokenCache == nil {
 			tokenCache = fallbackCache
 		}
 		if tokenLimiter == nil {
-			tokenLimiter = fallbackLimiter
+			tokenLimiter = fallbackTokens
 		}
+	}
+	clients := shared.Clients
+	if clients == nil {
+		clients = clientip.NewResolver(clientip.PrivateNetworks, nil)
+	}
+	loginGuard := shared.LoginGuard
+	if loginGuard == nil {
+		loginGuard = service.NewLoginGuard(limiter)
 	}
 
 	if pasetoSvc == nil {
@@ -136,23 +170,27 @@ func NewServer(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *grpc.S
 		storageSvc.SetQueue(deps[0].Queue)
 	}
 	tokenSvc := service.NewTokenService(tokenRepo, tokenCache, tokenLimiter)
-	authSvc := service.NewAuthService(userRepo, pasetoSvc)
+	authSvc := service.NewAuthService(userRepo, pasetoSvc, loginGuard)
 	reactionSvc := service.NewReactionService(reactionRepo)
 	commentSvc := service.NewCommentService(commentRepo)
-	pasteSvc := service.NewPasteService(pasteRepo)
+	pasteSvc := service.NewPasteService(pasteRepo, limiter)
 
 	var oidcVerifier interceptors.OIDCVerifier
 	if len(deps) > 0 && deps[0] != nil && deps[0].OIDC != nil {
 		oidcSrv := deps[0].OIDC
-		oidcVerifier = func(ctx context.Context, raw string) (uuid.UUID, error) {
+		oidcVerifier = func(ctx context.Context, raw string) (uuid.UUID, string, error) {
 			info, err := oidcSrv.VerifyAccessToken(ctx, raw)
 			if err != nil {
 				if errors.Is(err, oidc.ErrInvalidAccessToken) {
-					return uuid.Nil, interceptors.ErrTokenRejected
+					return uuid.Nil, "", interceptors.ErrTokenRejected
 				}
-				return uuid.Nil, err
+				return uuid.Nil, "", err
 			}
-			return info.UserID, nil
+			sessionID := ""
+			if info.SessionID != nil {
+				sessionID = auth.SSOSessionPrefix + info.SessionID.String()
+			}
+			return info.UserID, sessionID, nil
 		}
 	}
 
@@ -166,22 +204,30 @@ func NewServer(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *grpc.S
 		grpc.StatsHandler(otelgrpc.NewServerHandler()),
 		grpc.MaxRecvMsgSize(maxMsgSize),
 		grpc.MaxSendMsgSize(maxMsgSize),
+		grpc.InTapHandle(interceptors.ClientTap(clients, limiter)),
+		grpc.MaxConcurrentStreams(maxStreamsPerConnection),
+		grpc.ConnectionTimeout(connectionTimeout),
+		grpc.KeepaliveParams(keepalive.ServerParameters{MaxConnectionIdle: idleConnectionTimeout}),
 		grpc.ChainUnaryInterceptor(
 			interceptors.ErrorUnaryInterceptor(),
 			interceptors.AuthUnaryInterceptor(pasetoSvc, tokenSvc, tokenLimiter, oidcVerifier),
 			interceptors.PolicyUnaryInterceptor(interceptors.MethodPolicies),
+			interceptors.LimitUnaryInterceptor(limiter),
+			interceptors.TimeoutUnaryInterceptor(unaryTimeout),
 		),
 		grpc.ChainStreamInterceptor(
 			interceptors.ErrorStreamInterceptor(),
 			interceptors.AuthStreamInterceptor(pasetoSvc, tokenSvc, tokenLimiter, oidcVerifier),
 			interceptors.PolicyStreamInterceptor(interceptors.MethodPolicies),
+			interceptors.LimitStreamInterceptor(limiter),
+			interceptors.TimeoutStreamInterceptor(maxStreamAge),
 		),
 	)
 
 	// Register services
 	realmv1.RegisterHealthServiceServer(server, grpcServer.NewHealthServer(db, adminRepo))
 	realmv1.RegisterAuthServiceServer(server, grpcServer.NewAuthServer(authSvc))
-	realmv1.RegisterContactServiceServer(server, grpcServer.NewContactServer(contactSvc, adminRepo))
+	realmv1.RegisterContactServiceServer(server, grpcServer.NewContactServer(contactSvc, adminRepo, limiter))
 	realmv1.RegisterLastFMServiceServer(server, grpcServer.NewLastFMServer(cfg, lastFMSvc))
 	realmv1.RegisterStorageServiceServer(server, grpcServer.NewStorageServer(cfg, storageSvc, adminRepo))
 	realmv1.RegisterReactionServiceServer(server, grpcServer.NewReactionServer(reactionSvc, adminRepo))
