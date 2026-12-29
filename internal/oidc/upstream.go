@@ -41,8 +41,11 @@ func (s *Server) UpstreamProviders() []string {
 // WantsFreshSignIn reports whether the app asked for a new sign-in with prompt or max_age.
 func (s *Server) WantsFreshSignIn(ctx context.Context, authRequestID string) bool {
 	req, err := s.storage.authRequestByID(ctx, authRequestID)
-	return err == nil && (req.MaxAge != nil || slices.Contains(req.Prompt, oidc.PromptLogin) ||
-		slices.Contains(req.Prompt, oidc.PromptSelectAccount))
+	if err != nil || req == nil {
+		return false
+	}
+	return req.MaxAge != nil || slices.Contains(req.Prompt, oidc.PromptLogin) ||
+		slices.Contains(req.Prompt, oidc.PromptSelectAccount)
 }
 
 // UpstreamLoginRedirect records a provider login for an open sign-in request and returns
