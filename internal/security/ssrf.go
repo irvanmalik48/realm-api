@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"syscall"
@@ -18,46 +19,58 @@ var (
 	ErrDisallowedHost   = errors.New("target host is not in the allowed webhook domain whitelist")
 )
 
-var privateIPBlocks []*net.IPNet
-
-func init() {
-	for _, cidr := range []string{
-		"127.0.0.0/8",          // IPv4 loopback
-		"10.0.0.0/8",           // RFC1918
-		"172.16.0.0/12",        // RFC1918
-		"192.168.0.0/16",       // RFC1918
-		"169.254.0.0/16",       // Link-local / Cloud metadata
-		"0.0.0.0/8",            // Current network
-		"100.64.0.0/10",        // Carrier-grade NAT
-		"198.18.0.0/15",        // Benchmark testing
-		"::1/128",              // IPv6 loopback
-		"fc00::/7",             // IPv6 unique local
-		"fe80::/10",            // IPv6 link-local
-	} {
-		_, block, err := net.ParseCIDR(cidr)
-		if err == nil {
-			privateIPBlocks = append(privateIPBlocks, block)
-		}
+// blockedNetworks are not on the public internet, or lead back into a private network.
+var blockedNetworks = func() []netip.Prefix {
+	cidrs := []string{
+		"0.0.0.0/8",       // Current network
+		"10.0.0.0/8",      // RFC1918
+		"100.64.0.0/10",   // Carrier-grade NAT
+		"127.0.0.0/8",     // Loopback
+		"169.254.0.0/16",  // Link-local and cloud metadata
+		"172.16.0.0/12",   // RFC1918
+		"192.0.0.0/24",    // Protocol assignments
+		"192.0.2.0/24",    // Documentation
+		"192.168.0.0/16",  // RFC1918
+		"198.18.0.0/15",   // Benchmark testing
+		"198.51.100.0/24", // Documentation
+		"203.0.113.0/24",  // Documentation
+		"224.0.0.0/4",     // Multicast
+		"240.0.0.0/4",     // Reserved and broadcast
+		"::/96",           // Unspecified, loopback and old IPv4-compatible addresses
+		"64:ff9b::/96",    // NAT64, which reaches IPv4 addresses
+		"64:ff9b:1::/48",  // Local NAT64
+		"100::/64",        // Discard
+		"2001::/23",       // Protocol assignments, including Teredo
+		"2001:db8::/32",   // Documentation
+		"2002::/16",       // 6to4, which reaches IPv4 addresses
+		"fc00::/7",        // Unique local
+		"fe80::/10",       // Link-local
+		"fec0::/10",       // Old site-local
+		"ff00::/8",        // Multicast
 	}
-}
+	out := make([]netip.Prefix, 0, len(cidrs))
+	for _, cidr := range cidrs {
+		out = append(out, netip.MustParsePrefix(cidr))
+	}
+	return out
+}()
 
-// IsPrivateIP checks if an IP is private, loopback, or link-local.
+// IsPrivateIP reports whether an address must not be contacted on behalf of a caller.
 func IsPrivateIP(ip net.IP) bool {
-	if ip == nil {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
 		return true
 	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
-		return true
-	}
-	for _, block := range privateIPBlocks {
-		if block.Contains(ip) {
+	addr = addr.Unmap()
+	for _, block := range blockedNetworks {
+		if block.Contains(addr) {
 			return true
 		}
 	}
 	return false
 }
 
-// SafeDialer returns a dialer that prevents connections to private or loopback IPs (SSRF protection).
+// SafeDialControl prevents connections to private or loopback IPs (SSRF protection).
 func SafeDialControl() func(network, address string, c syscall.RawConn) error {
 	return func(network, address string, c syscall.RawConn) error {
 		host, _, err := net.SplitHostPort(address)
@@ -65,8 +78,7 @@ func SafeDialControl() func(network, address string, c syscall.RawConn) error {
 			host = address
 		}
 
-		ip := net.ParseIP(host)
-		if ip != nil && IsPrivateIP(ip) {
+		if IsPrivateIP(net.ParseIP(host)) {
 			return ErrPrivateIPBlocked
 		}
 		return nil
@@ -97,6 +109,10 @@ func NewSafeHTTPClient(timeout time.Duration) *http.Client {
 				if IsPrivateIP(ip.IP) {
 					return nil, fmt.Errorf("%w: %s (%s)", ErrPrivateIPBlocked, host, ip.IP)
 				}
+			}
+
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("no address found for %s", host)
 			}
 
 			return netDialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
