@@ -6,6 +6,8 @@ services:
     container_name: realm-api
     restart: unless-stopped
     init: true
+    security_opt:
+      - no-new-privileges:true
     stop_grace_period: 15s
     environment:
       - PORT=8080
@@ -95,7 +97,7 @@ services:
         max-file: "5"
 
   seaweedfs:
-    image: chrislusf/seaweedfs:latest
+    image: chrislusf/seaweedfs:4.59
     container_name: realm-seaweedfs
     restart: unless-stopped
     environment:
@@ -139,7 +141,7 @@ services:
       - caddy_net
       - internal_net
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8333/ || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8333/healthz || exit 1"]
       interval: 10s
       timeout: 3s
       retries: 3
