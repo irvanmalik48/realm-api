@@ -25,6 +25,9 @@ type AdminRepository interface {
 	AddAdmin(ctx context.Context, email string, permissions []string, createdBy *uuid.UUID) (*model.AdminUser, error)
 	UpdatePermissions(ctx context.Context, adminID uuid.UUID, permissions []string) (*model.AdminUser, error)
 	RemoveAdmin(ctx context.Context, adminID uuid.UUID) error
+	// HoldsPrivileges reports whether the user is an administrator or has any role or allow
+	// rule of their own.
+	HoldsPrivileges(ctx context.Context, userID uuid.UUID) (bool, error)
 }
 
 type adminRepository struct {
@@ -33,6 +36,21 @@ type adminRepository struct {
 
 func NewAdminRepository(db *database.DB) AdminRepository {
 	return &adminRepository{db: db}
+}
+
+func (r *adminRepository) HoldsPrivileges(ctx context.Context, userID uuid.UUID) (bool, error) {
+	var held bool
+	err := r.db.Pool.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM admin_users WHERE user_id = $1)
+			OR EXISTS (SELECT 1 FROM authz_role_assignments
+				WHERE user_id = $1 AND (expires_at IS NULL OR expires_at > NOW()))
+			OR EXISTS (SELECT 1 FROM authz_user_overrides
+				WHERE user_id = $1 AND effect = 'allow' AND (expires_at IS NULL OR expires_at > NOW()))`,
+		userID).Scan(&held)
+	if err != nil {
+		return false, fmt.Errorf("failed to check user privileges: %w", err)
+	}
+	return held, nil
 }
 
 func (r *adminRepository) ListAdmins(ctx context.Context) ([]model.AdminUser, error) {
