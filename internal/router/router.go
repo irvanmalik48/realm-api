@@ -170,6 +170,7 @@ func New(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *fiber.App {
 	contactHdlr := handler.NewContactHandler(cfg, contactSvc)
 	storageHdlr := handler.NewStorageHandler(cfg, storageSvc)
 	authHdlr := handler.NewAuthHandler(cfg, authSvc, oauthSvc, pasetoSvc)
+	authHdlr.SetStorage(storageSvc)
 	if adminRepo != nil {
 		authHdlr.SetAdminRepo(adminRepo)
 	}
@@ -267,6 +268,20 @@ func New(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *fiber.App {
 			return handler.ErrorResponse(c, "Too many authentication attempts. Please try again later.", http.StatusTooManyRequests)
 		},
 	})
+	// Counted per account: these requests come from realm-portal's server, not the browser
+	avatarLimiter := limiter.New(limiter.Config{
+		Max:        10,
+		Expiration: 10 * time.Minute,
+		KeyGenerator: func(c *fiber.Ctx) string {
+			if id, ok := middleware.GetAuthenticatedUserID(c); ok {
+				return id.String()
+			}
+			return c.IP()
+		},
+		LimitReached: func(c *fiber.Ctx) error {
+			return handler.ErrorResponse(c, "Too many picture uploads. Please try again later.", http.StatusTooManyRequests)
+		},
+	})
 	commentLimiter := limiter.New(limiter.Config{
 		Max:        10,
 		Expiration: 1 * time.Minute,
@@ -305,6 +320,7 @@ func New(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *fiber.App {
 	authGroup.Post("/2fa/disable", middleware.RequireUserAuth(pasetoSvc), authHdlr.Disable2FA)
 	authGroup.Get("/me", middleware.RequireUserAuth(pasetoSvc), authHdlr.GetMe)
 	authGroup.Patch("/profile", middleware.RequireUserAuth(pasetoSvc), authHdlr.UpdateProfile)
+	authGroup.Post("/avatar", middleware.RequireUserAuth(pasetoSvc), avatarLimiter, authHdlr.UploadAvatar)
 	authGroup.Post("/password", middleware.RequireUserAuth(pasetoSvc), authHdlr.SetPassword)
 	authGroup.Delete("/oauth/:provider", middleware.RequireUserAuth(pasetoSvc), authHdlr.UnlinkOAuth)
 	authGroup.Get("/google", authHdlr.GoogleLogin)
