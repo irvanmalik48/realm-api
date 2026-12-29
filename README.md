@@ -76,6 +76,7 @@ The HTTP service will listen on `http://localhost:8080` and the gRPC service on 
 | `GRPC_PORT` | `50051` | Port for the gRPC service |
 | `ENVIRONMENT` | `development` | Runtime environment (`development`, `production`, `test`) |
 | `ALLOWED_ORIGINS` | `https://irvanma.eu.org,https://hq.irvanma.eu.org` | Allowed origins for browser CORS requests |
+| `TRUSTED_PROXIES` | loopback and private networks | Networks (CIDR, comma-separated) of reverse proxies whose `X-Forwarded-For` counts |
 | `DATABASE_URL` | `""` | PostgreSQL connection string |
 | `STORAGE_BACKEND` | `local` | Storage engine (`local` for disk, `s3` for AWS S3 / R2 / MinIO) |
 | `STORAGE_DIR` | `./data/storage` | Local folder path where compressed files are stored |
