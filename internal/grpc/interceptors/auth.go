@@ -15,9 +15,10 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// OIDCVerifier checks an access token issued by the OIDC provider and returns its user.
+// OIDCVerifier checks an access token issued by the OIDC provider and returns its user and
+// the id of the sign-in session it belongs to.
 // It returns ErrTokenRejected for tokens that are not valid provider tokens.
-type OIDCVerifier func(ctx context.Context, raw string) (uuid.UUID, error)
+type OIDCVerifier func(ctx context.Context, raw string) (userID uuid.UUID, sessionID string, err error)
 
 // ErrTokenRejected marks a credential that is simply invalid, as opposed to a failure
 // to check it.
@@ -104,10 +105,10 @@ func authenticate(ctx context.Context, pasetoSvc auth.PasetoService, tokenSvc se
 	// Access token from the OIDC provider (opaque, checked against the database). PASETO
 	// tokens start with their version header, so anything else is tried here first.
 	if verifyOIDC != nil && !strings.HasPrefix(rawToken, "v2.") {
-		uid, err := verifyOIDC(ctx, rawToken)
+		uid, sessionID, err := verifyOIDC(ctx, rawToken)
 		switch {
 		case err == nil:
-			return context.WithValue(ctx, userIDKey, uid), nil
+			return auth.WithSessionID(context.WithValue(ctx, userIDKey, uid), sessionID), nil
 		case errors.Is(err, ErrTokenRejected):
 			return ctx, nil
 		default:
