@@ -51,6 +51,10 @@ func (h *LastFMHandler) GetRecentTracks(c *fiber.Ctx) error {
 			return ErrorResponse(c, "Internal server error", http.StatusInternalServerError)
 		}
 
+		if errors.Is(err, service.ErrInvalidLastFMUser) {
+			return ErrorResponse(c, "Username is not valid.", http.StatusBadRequest)
+		}
+
 		var upstreamErr *service.UpstreamError
 		if errors.As(err, &upstreamErr) {
 			return ErrorResponse(c, "Failed to fetch LastFM data", upstreamErr.StatusCode)
@@ -79,6 +83,10 @@ func (h *LastFMHandler) GetUserInfo(c *fiber.Ctx) error {
 		if errors.Is(err, service.ErrMissingAPIKey) {
 			log.Println("Missing LASTFM_API_KEY environment variable")
 			return ErrorResponse(c, "Internal server error", http.StatusInternalServerError)
+		}
+
+		if errors.Is(err, service.ErrInvalidLastFMUser) {
+			return ErrorResponse(c, "Username is not valid.", http.StatusBadRequest)
 		}
 
 		var upstreamErr *service.UpstreamError
