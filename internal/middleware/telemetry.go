@@ -92,7 +92,7 @@ func OpenTelemetryTracing() fiber.Handler {
 				semconv.URLPath(c.Path()),
 				semconv.URLScheme(c.Protocol()),
 				semconv.UserAgentOriginal(c.Get("User-Agent")),
-				semconv.ClientAddress(c.IP()),
+				semconv.ClientAddress(Client(c).String()),
 				attribute.String("http.route", routePath),
 			),
 		}
