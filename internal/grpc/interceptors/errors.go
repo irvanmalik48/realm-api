@@ -6,6 +6,7 @@ import (
 	"log"
 
 	"github.com/irvanmalik48/realm-api/internal/auth"
+	"github.com/irvanmalik48/realm-api/internal/ratelimit"
 	"github.com/irvanmalik48/realm-api/internal/repository"
 	"github.com/irvanmalik48/realm-api/internal/service"
 	"github.com/irvanmalik48/realm-api/internal/storage"
@@ -48,6 +49,7 @@ func MapError(err error) error {
 	// Validation / Bad Request
 	case errors.Is(err, service.ErrInvalidEmail),
 		errors.Is(err, service.ErrInvalidUsername),
+		errors.Is(err, service.ErrInvalidAvatarURL),
 		errors.Is(err, service.ErrPasswordTooShort),
 		errors.Is(err, service.ErrPasswordTooLong),
 		errors.Is(err, service.ErrFullNameRequired),
@@ -60,7 +62,7 @@ func MapError(err error) error {
 		return status.Error(codes.InvalidArgument, err.Error())
 
 	// Resource Limits
-	case errors.Is(err, service.ErrFileTooLarge):
+	case errors.Is(err, service.ErrFileTooLarge), errors.As(err, new(*ratelimit.Exceeded)):
 		return status.Error(codes.ResourceExhausted, err.Error())
 
 	// Permission Denied / Prohibited
@@ -70,14 +72,27 @@ func MapError(err error) error {
 		errors.Is(err, service.ErrOAuthEmailConflict):
 		return status.Error(codes.PermissionDenied, err.Error())
 
+	// The caller has to sign in again first
+	case errors.Is(err, service.ErrReauthRequired):
+		return status.Error(codes.FailedPrecondition, err.Error())
+
 	// Database Unavailable
-	case errors.Is(err, service.ErrDatabaseUnavailable):
+	case errors.Is(err, service.ErrDatabaseUnavailable), errors.Is(err, service.ErrBusy):
 		return status.Error(codes.Unavailable, err.Error())
 
 	default:
 		log.Printf("[gRPC Internal Error] %v\n", err)
 		return status.Error(codes.Internal, "An internal server error occurred")
 	}
+}
+
+// mapError is MapError plus the retry-after trailer for limits.
+func mapError(ctx context.Context, err error) error {
+	var exceeded *ratelimit.Exceeded
+	if errors.As(err, &exceeded) {
+		return TooManyRequests(ctx, exceeded.Error(), exceeded.Wait)
+	}
+	return MapError(err)
 }
 
 // ErrorUnaryInterceptor intercepts unary RPC calls, recovers from panics, and maps internal errors.
@@ -95,7 +110,7 @@ func ErrorUnaryInterceptor() grpc.UnaryServerInterceptor {
 			}
 		}()
 		resp, err = handler(ctx, req)
-		return resp, MapError(err)
+		return resp, mapError(ctx, err)
 	}
 }
 
@@ -114,6 +129,6 @@ func ErrorStreamInterceptor() grpc.StreamServerInterceptor {
 			}
 		}()
 		err = handler(srv, ss)
-		return MapError(err)
+		return mapError(ss.Context(), err)
 	}
 }
