@@ -25,6 +25,9 @@ var (
 	ErrRepositoryRequired = errors.New("database repository required for metadata tracking")
 )
 
+// maxPresignExpiry is also the longest S3 itself allows.
+const maxPresignExpiry = 7 * 24 * time.Hour
+
 type StorageService interface {
 	Upload(ctx context.Context, filename string, reader io.Reader, explicitContentType string) (*model.FileDTO, error)
 	Get(ctx context.Context, id uuid.UUID) (*model.FileRecord, io.ReadCloser, error)
@@ -207,6 +210,7 @@ func (s *storageService) Get(ctx context.Context, id uuid.UUID) (*model.FileReco
 			ID:          id,
 			Filename:    id.String(),
 			ContentType: "application/octet-stream",
+			IsPublic:    true,
 		}
 	}
 
@@ -233,6 +237,7 @@ func (s *storageService) GetAsWebP(ctx context.Context, id uuid.UUID) (*model.Fi
 			ID:          id,
 			Filename:    id.String(),
 			ContentType: "application/octet-stream",
+			IsPublic:    true,
 		}
 	}
 
@@ -418,6 +423,8 @@ func (s *storageService) GeneratePresignedURL(ctx context.Context, id uuid.UUID,
 		return "", time.Time{}, errors.New("presigned URLs are only supported on S3 storage backend")
 	}
 
+	// These links work without signing in, so they must not live for ever
+	expiry = min(expiry, maxPresignExpiry)
 	url, err := s3Eng.GeneratePresignedURL(ctx, id, expiry)
 	if err != nil {
 		return "", time.Time{}, err
