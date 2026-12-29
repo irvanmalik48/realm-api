@@ -55,8 +55,11 @@ type Limiter struct {
 }
 
 // New returns a running Limiter; Close stops its background sweep.
-func New() *Limiter {
-	l := &Limiter{now: time.Now, stop: make(chan struct{}), seed: maphash.MakeSeed()}
+func New() *Limiter { return NewWithClock(time.Now) }
+
+// NewWithClock is New with another source of time, for tests that must not see a refill.
+func NewWithClock(now func() time.Time) *Limiter {
+	l := &Limiter{now: now, stop: make(chan struct{}), seed: maphash.MakeSeed()}
 	for i := range l.shards {
 		l.shards[i].buckets = make(map[string]*bucket)
 	}
