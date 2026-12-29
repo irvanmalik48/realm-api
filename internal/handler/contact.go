@@ -84,7 +84,7 @@ func (h *ContactHandler) Handle(c *fiber.Ctx) error {
 		return ErrorResponse(c, "Message cannot exceed 5000 characters", http.StatusBadRequest)
 	}
 
-	ipAddress := c.IP()
+	ipAddress := clientAddr(c)
 	userAgent := c.Get("User-Agent")
 
 	if _, err := h.service.SendMessage(c.Context(), &req, ipAddress, userAgent); err != nil {
