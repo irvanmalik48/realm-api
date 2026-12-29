@@ -368,7 +368,7 @@ Stores an image and sets it as the caller's profile picture. Unlike `POST /v1/st
 ---
 
 #### `POST /v1/auth/password`
-Sets an initial password for OAuth-registered users or changes an existing password.
+Sets an initial password for OAuth-registered users or changes an existing password. Every other login of the user ends, including single sign-on sessions and their tokens; the calling session stays signed in. Turning 2FA on or off does the same.
 
 - **Authentication**: Required (`Authorization: Bearer <paseto-token>`).
 - **Request Body**:
@@ -773,7 +773,7 @@ Enabled when `OIDC_ISSUER` is set (with `OIDC_SECRET`, `PORTAL_URL` and `PORTAL_
 
 - **Flow:** authorization code only, `code_challenge_method=S256` required. Pass `acr_values=mfa` (or register the client with `-require-mfa`) to demand a second factor.
 - **Tokens:** ID tokens are JWTs signed with Ed25519 (`EdDSA`). Access tokens are opaque and checked against the database, so revocation is immediate. Refresh tokens rotate on every use; reusing one revokes the whole chain.
-- **Sessions:** a sign-in opens an SSO session at realm-api, so other apps sign in without asking again. `end_session` ends this browser's session and every token issued in it.
+- **Sessions:** a sign-in opens an SSO session at realm-api, so other apps sign in without asking again. `end_session` ends this browser's session and every token issued in it. Changing the password or 2FA ends all of the user's other sessions, and deactivation or an email change by an administrator ends all of them.
 - **Safety:** each sign-in request is bound to the browser that started it, Google/GitHub logins still require the account's second factor, and the login API only accepts the portal's own client credentials.
 
 | Endpoint | Description |
