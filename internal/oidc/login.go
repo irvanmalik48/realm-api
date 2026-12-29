@@ -262,7 +262,8 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 // requirePortal authenticates the caller as the portal's own OIDC client, so only the
 // portal's server can drive logins through this API. The returned request carries the
-// visitor the portal named, and the given limits have been taken for that visitor.
+// visitor the portal named, and the given limits have been taken for that visitor. The
+// general limits run earlier and only count per visitor when HeaderApp is sent as well.
 func (s *Server) requirePortal(w http.ResponseWriter, r *http.Request, policies ...ratelimit.Policy) (*http.Request, bool) {
 	id, secret, ok := r.BasicAuth()
 	if !ok || id != s.portalClientID || s.storage.AuthorizeClientIDSecret(r.Context(), id, secret) != nil {
