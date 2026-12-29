@@ -39,6 +39,7 @@ func (r *commentRepository) GetCommentsBySlug(ctx context.Context, slug string, 
 		JOIN users u ON c.user_id = u.id
 		WHERE c.post_slug = $1
 		ORDER BY c.created_at ASC
+		LIMIT 5000
 	`
 	rows, err := r.db.Pool.Query(ctx, query, slug)
 	if err != nil {
