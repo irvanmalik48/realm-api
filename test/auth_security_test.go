@@ -29,10 +29,10 @@ type stubOAuth struct {
 	info *service.OAuthUserInfo
 }
 
-func (s *stubOAuth) GetGoogleAuthURL(state string) string {
+func (s *stubOAuth) GetGoogleAuthURL(state string, pickAccount bool) string {
 	return "https://accounts.example/auth?state=" + state
 }
-func (s *stubOAuth) GetGitHubAuthURL(state string) string {
+func (s *stubOAuth) GetGitHubAuthURL(state string, pickAccount bool) string {
 	return "https://github.example/auth?state=" + state
 }
 func (s *stubOAuth) HandleGoogleCallback(ctx context.Context, code string) (*service.OAuthUserInfo, error) {
