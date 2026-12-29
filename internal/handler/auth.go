@@ -338,7 +338,7 @@ func (h *AuthHandler) UploadAvatar(c *fiber.Ctx) error {
 		return ErrorResponse(c, "The picture could not be read. It must be a valid image of at most 4096x4096 pixels.", http.StatusBadRequest)
 	}
 
-	stored, err := h.storageSvc.Upload(c.Context(), "avatar", bytes.NewReader(data), contentType)
+	stored, err := h.storageSvc.Upload(c.Context(), model.AvatarFilename, bytes.NewReader(data), contentType)
 	if err != nil {
 		return internalError(c, "store avatar", err)
 	}
@@ -773,6 +773,41 @@ func (h *AuthHandler) Enable2FA(c *fiber.Ctx) error {
 	}
 
 	return c.Status(http.StatusOK).JSON(resp)
+}
+
+func (h *AuthHandler) DeleteAccount(c *fiber.Ctx) error {
+	userID, ok := getUserIDFromLocals(c)
+	if !ok {
+		return ErrorResponse(c, "Unauthorized", http.StatusUnauthorized)
+	}
+	var input model.DeleteAccountRequest
+	if err := c.BodyParser(&input); err != nil {
+		return ErrorResponse(c, "Invalid request body. Expected JSON.", http.StatusBadRequest)
+	}
+
+	avatarFile, err := h.authSvc.DeleteAccount(c.Context(), userID, input)
+	switch {
+	case err == nil:
+	case errors.Is(err, service.ErrDeleteUsername), errors.Is(err, service.ErrDeleteDenied):
+		return ErrorResponse(c, err.Error(), http.StatusBadRequest)
+	case errors.Is(err, service.Err2FATooManyAttempts):
+		return ErrorResponse(c, err.Error(), http.StatusTooManyRequests)
+	case errors.Is(err, repository.ErrSuperadminAccount):
+		return ErrorResponse(c, "Superadmin accounts cannot be deleted. Have another superadmin remove that role first.", http.StatusForbidden)
+	default:
+		return internalError(c, "delete account", err)
+	}
+
+	// The account is gone either way, so a leftover file is only logged
+	if avatarFile != nil && h.storageSvc != nil {
+		if err := h.storageSvc.Delete(c.Context(), *avatarFile); err != nil {
+			log.Printf("[Auth] could not remove avatar %s of a deleted account: %v", *avatarFile, err)
+		}
+	}
+	return c.Status(http.StatusOK).JSON(fiber.Map{
+		"status":  "success",
+		"message": "Your account has been deleted",
+	})
 }
 
 func (h *AuthHandler) Disable2FA(c *fiber.Ctx) error {
