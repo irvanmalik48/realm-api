@@ -1,0 +1,9 @@
+# Secrets, local data and history have no place in the build context
+.git
+.github
+.env*
+**/s3.json
+data
+test
+scripts
+*.md
