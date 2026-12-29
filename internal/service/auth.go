@@ -10,14 +10,16 @@ import (
 	"image/png"
 	"log"
 	"net/mail"
+	"net/url"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/irvanmalik48/realm-api/internal/auth"
+	"github.com/irvanmalik48/realm-api/internal/clientip"
 	"github.com/irvanmalik48/realm-api/internal/model"
+	"github.com/irvanmalik48/realm-api/internal/ratelimit"
 	"github.com/irvanmalik48/realm-api/internal/repository"
 	"github.com/pquerna/otp"
 	"github.com/pquerna/otp/totp"
@@ -54,6 +56,11 @@ var (
 	ErrDeleteDenied        = errors.New("incorrect password or code")
 	Err2FADisableDenied    = errors.New("invalid confirmation code or password")
 	ErrSessionRequired     = errors.New("an authenticated session is required")
+
+	ErrTooManyAttempts  = errors.New("too many attempts; wait a minute and try again")
+	ErrInvalidAvatarURL = errors.New("the picture address must be an http or https URL")
+	// ErrReauthRequired is returned for changes that need a sign-in from the last few minutes.
+	ErrReauthRequired = errors.New("please sign in again to confirm it is you, then retry")
 )
 
 // Precomputed valid bcrypt hash used to prevent timing attacks when a user is not found
@@ -67,8 +74,17 @@ var (
 var usernameRegex = regexp.MustCompile(`^[a-zA-Z0-9_]{3,30}$`)
 
 const (
-	twoFactorChallengeTTL   = 5 * time.Minute
-	twoFactorAttemptsPerMin = 5
+	twoFactorChallengeTTL = 5 * time.Minute
+
+	// recentSignIn is how old a sign-in may be for changes that would let somebody with a
+	// stolen session keep or destroy the account.
+	recentSignIn = 15 * time.Minute
+	// twoFactorSetupTime is added while somebody is setting up their authenticator.
+	twoFactorSetupTime = 15 * time.Minute
+
+	maxEmailLength      = 254
+	maxIdentifierLength = 254
+	maxAvatarURLLength  = 2048
 )
 
 type AuthService interface {
@@ -102,25 +118,32 @@ type AuthService interface {
 	// VerifySecondFactor checks a TOTP or recovery code for an active user with 2FA enabled,
 	// with per-account rate limiting and TOTP replay protection.
 	VerifySecondFactor(ctx context.Context, userID uuid.UUID, code string) (*model.User, error)
+	// RequireRecentSignIn returns ErrReauthRequired unless the caller's session began a few
+	// minutes ago at most.
+	RequireRecentSignIn(ctx context.Context, userID uuid.UUID) error
 }
 
 type authService struct {
-	userRepo     repository.UserRepository
-	pasetoSvc    auth.PasetoService
-	attempts     *auth.TokenRateLimiter
-	totpReplay   map[uuid.UUID]uint64
-	tokenTTL     time.Duration
-	totpReplayMu sync.Mutex
+	userRepo  repository.UserRepository
+	pasetoSvc auth.PasetoService
+	guard     *LoginGuard
+	tokenTTL  time.Duration
 }
 
-func NewAuthService(userRepo repository.UserRepository, pasetoSvc auth.PasetoService) AuthService {
-	return &authService{
-		userRepo:   userRepo,
-		pasetoSvc:  pasetoSvc,
-		tokenTTL:   7 * 24 * time.Hour,
-		attempts:   auth.NewTokenRateLimiter(),
-		totpReplay: make(map[uuid.UUID]uint64),
+// NewAuthService builds the service. Pass one LoginGuard to every instance in the process;
+// without it the instance counts attempts on its own.
+func NewAuthService(userRepo repository.UserRepository, pasetoSvc auth.PasetoService, guard ...*LoginGuard) AuthService {
+	s := &authService{
+		userRepo:  userRepo,
+		pasetoSvc: pasetoSvc,
+		tokenTTL:  7 * 24 * time.Hour,
 	}
+	if len(guard) > 0 && guard[0] != nil {
+		s.guard = guard[0]
+	} else {
+		s.guard = NewLoginGuard(ratelimit.New())
+	}
+	return s
 }
 
 func (s *authService) getConnectedAccounts(ctx context.Context, userID uuid.UUID) []model.OAuthAccount {
@@ -186,7 +209,7 @@ func (s *authService) Register(ctx context.Context, input model.RegisterInput) (
 	fullName := strings.TrimSpace(input.FullName)
 
 	// 1. Validation
-	if _, err := mail.ParseAddress(email); err != nil || !strings.Contains(email, "@") {
+	if !validEmail(email) {
 		return nil, ErrInvalidEmail
 	}
 	if !usernameRegex.MatchString(username) {
@@ -200,6 +223,10 @@ func (s *authService) Register(ctx context.Context, input model.RegisterInput) (
 	}
 	if len(fullName) < 2 || len(fullName) > 100 {
 		return nil, ErrFullNameRequired
+	}
+	avatarURL, err := cleanAvatarURL(input.AvatarURL)
+	if err != nil {
+		return nil, err
 	}
 
 	// 2. Hash Password
@@ -217,7 +244,7 @@ func (s *authService) Register(ctx context.Context, input model.RegisterInput) (
 		Username:     strings.ToLower(username),
 		FullName:     fullName,
 		PasswordHash: &hashStr,
-		AvatarURL:    input.AvatarURL,
+		AvatarURL:    avatarURL,
 		Provider:     "local",
 		IsActive:     true,
 		CreatedAt:    now,
@@ -256,17 +283,30 @@ func (s *authService) AuthenticatePassword(ctx context.Context, identifier, pass
 	}
 
 	identifier = strings.TrimSpace(identifier)
-	if identifier == "" || password == "" {
+	if identifier == "" || password == "" || len(identifier) > maxIdentifierLength {
 		return nil, ErrInvalidCredentials
 	}
 
 	user, err := s.userRepo.GetByIdentifier(ctx, identifier)
-	if err != nil {
-		if errors.Is(err, repository.ErrUserNotFound) {
-			_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(password))
-			return nil, ErrInvalidCredentials
-		}
+	if err != nil && !errors.Is(err, repository.ErrUserNotFound) {
 		return nil, err
+	}
+
+	// Unknown names are limited in the same way, so a limit does not reveal who has an account
+	account := "name:" + strings.ToLower(identifier)
+	if user != nil && err == nil {
+		account = user.ID.String()
+	}
+	attempts := []ratelimit.Attempt{
+		{Key: "password|" + account + "|" + clientKey(ctx), Rule: ratelimit.PasswordPerClient},
+		{Key: "password|" + account, Rule: ratelimit.PasswordPerAccount},
+	}
+	if limitErr := s.guard.limiter.Guess(ErrTooManyAttempts, attempts...); limitErr != nil {
+		return nil, limitErr
+	}
+	if err != nil {
+		_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(password))
+		return nil, ErrInvalidCredentials
 	}
 
 	if user.PasswordHash == nil || *user.PasswordHash == "" {
@@ -277,6 +317,8 @@ func (s *authService) AuthenticatePassword(ctx context.Context, identifier, pass
 	if err := bcrypt.CompareHashAndPassword([]byte(*user.PasswordHash), []byte(password)); err != nil {
 		return nil, ErrInvalidCredentials
 	}
+
+	s.guard.limiter.Correct(attempts...)
 
 	// Only reveal the deactivated state to someone who proved knowledge of the password
 	if !user.IsActive {
@@ -546,8 +588,11 @@ func (s *authService) UpdateProfile(ctx context.Context, userID uuid.UUID, input
 		if strings.TrimSpace(*input.AvatarURL) == "" {
 			user.AvatarURL = nil
 		} else {
-			trimmedURL := strings.TrimSpace(*input.AvatarURL)
-			user.AvatarURL = &trimmedURL
+			avatarURL, err := cleanAvatarURL(input.AvatarURL)
+			if err != nil {
+				return nil, err
+			}
+			user.AvatarURL = avatarURL
 		}
 	}
 
@@ -582,9 +627,17 @@ func (s *authService) SetPassword(ctx context.Context, userID uuid.UUID, input m
 		if input.CurrentPassword == nil || *input.CurrentPassword == "" {
 			return ErrCurrentPasswordReq
 		}
+		attempts := reauthAttempts(userID)
+		if err := s.guard.limiter.Guess(ErrTooManyAttempts, attempts...); err != nil {
+			return err
+		}
 		if err := bcrypt.CompareHashAndPassword([]byte(*user.PasswordHash), []byte(*input.CurrentPassword)); err != nil {
 			return ErrCurrentPasswordBad
 		}
+		s.guard.limiter.Correct(attempts...)
+	} else if err := s.RequireRecentSignIn(ctx, userID); err != nil {
+		// A first password is a new way into the account
+		return err
 	}
 
 	// Hash new password
@@ -633,6 +686,9 @@ func (s *authService) UnlinkOAuthAccount(ctx context.Context, userID uuid.UUID, 
 		return ErrDatabaseUnavailable
 	}
 
+	if err := s.RequireRecentSignIn(ctx, userID); err != nil {
+		return err
+	}
 	return s.userRepo.UnlinkOAuthAccount(ctx, userID, provider)
 }
 
@@ -651,7 +707,7 @@ func (s *authService) CheckAvailability(ctx context.Context, username, email str
 		}
 		if email != "" {
 			trimmedEmail := strings.TrimSpace(email)
-			if _, err := mail.ParseAddress(trimmedEmail); err != nil || !strings.Contains(trimmedEmail, "@") {
+			if !validEmail(trimmedEmail) {
 				resp.EmailAvailable = &boolFalse
 				resp.EmailReason = "Invalid email format"
 			} else {
@@ -682,7 +738,7 @@ func (s *authService) CheckAvailability(ctx context.Context, username, email str
 
 	if email != "" {
 		trimmedEmail := strings.TrimSpace(email)
-		if _, err := mail.ParseAddress(trimmedEmail); err != nil || !strings.Contains(trimmedEmail, "@") {
+		if !validEmail(trimmedEmail) {
 			resp.EmailAvailable = &boolFalse
 			resp.EmailReason = "Invalid email format"
 		} else {
@@ -700,13 +756,6 @@ func (s *authService) CheckAvailability(ctx context.Context, username, email str
 	}
 
 	return resp, nil
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }
 
 const recoveryCharset = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
@@ -751,16 +800,7 @@ func (s *authService) acceptTOTP(userID uuid.UUID, code, secret string) bool {
 	if !ok {
 		return false
 	}
-	s.totpReplayMu.Lock()
-	defer s.totpReplayMu.Unlock()
-	if last, seen := s.totpReplay[userID]; seen && counter <= last {
-		return false
-	}
-	if len(s.totpReplay) > 50000 {
-		s.totpReplay = make(map[uuid.UUID]uint64)
-	}
-	s.totpReplay[userID] = counter
-	return true
+	return s.guard.firstUse(userID, counter)
 }
 
 func (s *authService) Setup2FA(ctx context.Context, userID uuid.UUID) (*model.Setup2FAResponse, error) {
@@ -774,6 +814,9 @@ func (s *authService) Setup2FA(ctx context.Context, userID uuid.UUID) (*model.Se
 	}
 	if user.TwoFactorEnabled {
 		return nil, Err2FAAlreadyEnabled
+	}
+	if err := s.RequireRecentSignIn(ctx, userID); err != nil {
+		return nil, err
 	}
 
 	key, err := totp.Generate(totp.GenerateOpts{
@@ -826,10 +869,19 @@ func (s *authService) Enable2FA(ctx context.Context, userID uuid.UUID, code, _ s
 	if user.TwoFactorSecret == nil || *user.TwoFactorSecret == "" {
 		return nil, Err2FANoPendingSecret
 	}
+	// Whoever turns this on can lock the owner out
+	if err := s.signedInWithin(ctx, userID, recentSignIn+twoFactorSetupTime); err != nil {
+		return nil, err
+	}
 
+	attempts := reauthAttempts(userID)
+	if err := s.guard.limiter.Guess(Err2FATooManyAttempts, attempts...); err != nil {
+		return nil, err
+	}
 	if !s.acceptTOTP(userID, code, *user.TwoFactorSecret) {
 		return nil, Err2FASetupCodeInvalid
 	}
+	s.guard.limiter.Correct(attempts...)
 
 	recoveryCodes := generateRecoveryCodes(8)
 	if err := s.userRepo.Enable2FA(ctx, userID, *user.TwoFactorSecret, recoveryCodes); err != nil {
@@ -852,11 +904,11 @@ func (s *authService) DeleteAccount(ctx context.Context, userID uuid.UUID, input
 	if s.userRepo == nil {
 		return nil, ErrDatabaseUnavailable
 	}
-	if allowed, _, _ := s.attempts.Allow("delete-account:"+userID.String(), twoFactorAttemptsPerMin); !allowed {
-		return nil, Err2FATooManyAttempts
-	}
 	user, err := s.userRepo.GetByID(ctx, userID)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.guard.limiter.Guess(Err2FATooManyAttempts, reauthAttempts(userID)...); err != nil {
 		return nil, err
 	}
 	if !strings.EqualFold(strings.TrimSpace(input.Username), user.Username) {
@@ -871,6 +923,11 @@ func (s *authService) DeleteAccount(ctx context.Context, userID uuid.UUID, input
 	case user.TwoFactorEnabled && user.TwoFactorSecret != nil:
 		if !s.acceptTOTP(userID, input.Code, *user.TwoFactorSecret) {
 			return nil, ErrDeleteDenied
+		}
+	default:
+		// Nothing to ask for, so the sign-in itself has to be the proof
+		if err := s.RequireRecentSignIn(ctx, userID); err != nil {
+			return nil, err
 		}
 	}
 
@@ -888,8 +945,9 @@ func (s *authService) Disable2FA(ctx context.Context, userID uuid.UUID, code, pa
 		return ErrDatabaseUnavailable
 	}
 
-	if allowed, _, _ := s.attempts.Allow("2fa-disable:"+userID.String(), twoFactorAttemptsPerMin); !allowed {
-		return Err2FATooManyAttempts
+	attempts := reauthAttempts(userID)
+	if err := s.guard.limiter.Guess(Err2FATooManyAttempts, attempts...); err != nil {
+		return err
 	}
 
 	user, err := s.userRepo.GetByID(ctx, userID)
@@ -915,6 +973,7 @@ func (s *authService) Disable2FA(ctx context.Context, userID uuid.UUID, code, pa
 	if !valid {
 		return Err2FADisableDenied
 	}
+	s.guard.limiter.Correct(attempts...)
 
 	if err := s.userRepo.Disable2FA(ctx, userID); err != nil {
 		return err
@@ -966,9 +1025,15 @@ func (s *authService) VerifySecondFactor(ctx context.Context, userID uuid.UUID, 
 		return nil, ErrDatabaseUnavailable
 	}
 
-	// Per-account limit on top of the per-IP limiter, so distributed guessing cannot brute force 6 digits
-	if allowed, _, _ := s.attempts.Allow("2fa-verify:"+userID.String(), twoFactorAttemptsPerMin); !allowed {
-		return nil, Err2FATooManyAttempts
+	// Per-account limits on top of the per-client ones, so distributed guessing cannot brute force 6 digits
+	account, client := "2fa|"+userID.String(), clientKey(ctx)
+	attempts := []ratelimit.Attempt{
+		{Key: account + "|minute|" + client, Rule: ratelimit.SecondFactorPerClient},
+		{Key: account + "|hour|" + client, Rule: ratelimit.SecondFactorHourly},
+		{Key: account, Rule: ratelimit.SecondFactorPerAccount},
+	}
+	if err := s.guard.limiter.Guess(Err2FATooManyAttempts, attempts...); err != nil {
+		return nil, err
 	}
 
 	user, err := s.userRepo.GetByID(ctx, userID)
@@ -999,5 +1064,68 @@ func (s *authService) VerifySecondFactor(ctx context.Context, userID uuid.UUID, 
 	if !valid {
 		return nil, Err2FAInvalidCode
 	}
+	s.guard.limiter.Correct(attempts...)
 	return user, nil
+}
+
+// RequireRecentSignIn returns ErrReauthRequired unless the caller signed in just now.
+func (s *authService) RequireRecentSignIn(ctx context.Context, userID uuid.UUID) error {
+	return s.signedInWithin(ctx, userID, recentSignIn)
+}
+
+func (s *authService) signedInWithin(ctx context.Context, userID uuid.UUID, window time.Duration) error {
+	if s.userRepo == nil {
+		return ErrDatabaseUnavailable
+	}
+	sessionID := auth.SessionIDFromContext(ctx)
+	if sessionID == "" {
+		return ErrReauthRequired
+	}
+	signedInAt, err := s.userRepo.SessionStartedAt(ctx, sessionID, userID)
+	if errors.Is(err, repository.ErrSessionNotFound) {
+		return ErrReauthRequired
+	}
+	if err != nil {
+		return err
+	}
+	if time.Since(signedInAt) > window {
+		return ErrReauthRequired
+	}
+	return nil
+}
+
+// reauthAttempts counts wrong passwords and codes from an account that is signed in.
+func reauthAttempts(userID uuid.UUID) []ratelimit.Attempt {
+	return []ratelimit.Attempt{
+		{Key: "reauth|minute|" + userID.String(), Rule: ratelimit.Reauth},
+		{Key: "reauth|hour|" + userID.String(), Rule: ratelimit.ReauthHourly},
+	}
+}
+
+func clientKey(ctx context.Context) string {
+	client, _ := clientip.FromContext(ctx)
+	return client.Key()
+}
+
+// validEmail accepts a bare address only; "Name <a@b>" would parse as well.
+func validEmail(email string) bool {
+	addr, err := mail.ParseAddress(email)
+	return err == nil && addr != nil && addr.Address == email && len(email) <= maxEmailLength
+}
+
+// cleanAvatarURL accepts http(s) URLs and paths on this API, which is what uploads return.
+func cleanAvatarURL(raw *string) (*string, error) {
+	if raw == nil || strings.TrimSpace(*raw) == "" {
+		return nil, nil
+	}
+	value := strings.TrimSpace(*raw)
+	u, err := url.Parse(value)
+	if err != nil || len(value) > maxAvatarURLLength {
+		return nil, ErrInvalidAvatarURL
+	}
+	local := u.Scheme == "" && u.Host == "" && strings.HasPrefix(value, "/v1/")
+	if !local && (u.Host == "" || (u.Scheme != "https" && u.Scheme != "http")) {
+		return nil, ErrInvalidAvatarURL
+	}
+	return &value, nil
 }
