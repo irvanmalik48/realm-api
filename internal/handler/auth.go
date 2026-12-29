@@ -1,11 +1,13 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -20,6 +22,7 @@ import (
 	"github.com/irvanmalik48/realm-api/internal/model"
 	"github.com/irvanmalik48/realm-api/internal/repository"
 	"github.com/irvanmalik48/realm-api/internal/service"
+	"github.com/irvanmalik48/realm-api/internal/storage"
 )
 
 const (
@@ -28,6 +31,7 @@ const (
 	oauthLinkTicketTTL = 5 * time.Minute
 	uploadTokenTTL     = 10 * time.Minute
 	maxNonceLength     = 128
+	maxAvatarBytes     = 2 << 20
 )
 
 func getUserIDFromLocals(c *fiber.Ctx) (uuid.UUID, bool) {
@@ -86,6 +90,7 @@ type AuthHandler struct {
 	adminRepo     repository.AdminRepository
 	usedExchanges *usedTokenSet
 	sso           UpstreamSignIn
+	storageSvc    service.StorageService
 }
 
 // UpstreamSignIn is the part of the OIDC provider that Google and GitHub logins hand
@@ -113,6 +118,19 @@ func NewAuthHandler(cfg *config.Config, authSvc service.AuthService, oauthSvc se
 // SetAdminRepo lets GetMe report the caller's admin role.
 func (h *AuthHandler) SetAdminRepo(repo repository.AdminRepository) {
 	h.adminRepo = repo
+}
+
+// SetStorage enables profile picture uploads.
+func (h *AuthHandler) SetStorage(svc service.StorageService) {
+	h.storageSvc = svc
+}
+
+// accountURL is the realm-portal page where people manage their account.
+func (h *AuthHandler) accountURL() string {
+	if h.cfg != nil && h.cfg.PortalURL != "" {
+		return strings.TrimRight(h.cfg.PortalURL, "/") + "/account"
+	}
+	return "http://localhost:3002/account"
 }
 
 func (h *AuthHandler) frontendURL() string {
@@ -283,6 +301,67 @@ func (h *AuthHandler) UpdateProfile(c *fiber.Ctx) error {
 	})
 }
 
+// UploadAvatar stores a picture and makes it the caller's profile picture. The general
+// upload endpoint needs the storage:write permission; this one is open to every account,
+// so it only takes small files that really are images.
+func (h *AuthHandler) UploadAvatar(c *fiber.Ctx) error {
+	userID, ok := getUserIDFromLocals(c)
+	if !ok {
+		return ErrorResponse(c, "Unauthorized", http.StatusUnauthorized)
+	}
+	if h.storageSvc == nil {
+		return ErrorResponse(c, "Picture uploads are unavailable", http.StatusServiceUnavailable)
+	}
+
+	header, err := c.FormFile("file")
+	if err != nil {
+		return ErrorResponse(c, "No picture uploaded. Please provide a 'file' form field.", http.StatusBadRequest)
+	}
+	if header.Size > maxAvatarBytes {
+		return ErrorResponse(c, "The picture must not be larger than 2 MB.", http.StatusRequestEntityTooLarge)
+	}
+	file, err := header.Open()
+	if err != nil {
+		return internalError(c, "open avatar upload", err)
+	}
+	defer func() { _ = file.Close() }()
+	data, err := io.ReadAll(file)
+	if err != nil {
+		return internalError(c, "read avatar upload", err)
+	}
+
+	contentType := http.DetectContentType(data)
+	if !storage.IsImageMime(contentType) {
+		return ErrorResponse(c, "The picture must be a PNG, JPEG, GIF or WebP image.", http.StatusBadRequest)
+	}
+	if _, imgErr := storage.ProcessImage(bytes.NewReader(data)); imgErr != nil {
+		return ErrorResponse(c, "The picture could not be read. It must be a valid image of at most 4096x4096 pixels.", http.StatusBadRequest)
+	}
+
+	stored, err := h.storageSvc.Upload(c.Context(), "avatar", bytes.NewReader(data), contentType)
+	if err != nil {
+		return internalError(c, "store avatar", err)
+	}
+	// Other apps show the picture too, so it needs a full URL whenever ours is known
+	avatarURL := stored.URL
+	if h.cfg != nil && h.cfg.OIDCIssuer != "" && strings.HasPrefix(avatarURL, "/") {
+		avatarURL = strings.TrimRight(h.cfg.OIDCIssuer, "/") + avatarURL
+	}
+	userDTO, err := h.authSvc.UpdateProfile(c.Context(), userID, model.UpdateProfileInput{AvatarURL: &avatarURL})
+	if err != nil {
+		if delErr := h.storageSvc.Delete(c.Context(), stored.ID); delErr != nil {
+			log.Printf("[Auth] could not remove unused avatar %s: %v", stored.ID, delErr)
+		}
+		return internalError(c, "set avatar", err)
+	}
+
+	return c.Status(http.StatusOK).JSON(fiber.Map{
+		"status":  "success",
+		"message": "Profile picture updated successfully",
+		"user":    userDTO,
+	})
+}
+
 // OAuthLinkTicket issues a short-lived, unforgeable ticket that lets the browser start an
 // OAuth flow which links the provider to the caller's account.
 func (h *AuthHandler) OAuthLinkTicket(c *fiber.Ctx) error {
@@ -344,7 +423,7 @@ func (h *AuthHandler) startOAuth(c *fiber.Ctx, provider string, authURL func(sta
 	linkValue := ""
 	if ticket := c.Query("link"); ticket != "" && h.pasetoSvc != nil {
 		if _, err := h.pasetoSvc.VerifySession(c.Context(), ticket, auth.PurposeOAuthLink); err != nil {
-			return c.Redirect(h.frontendURL()+"/settings?error=link_expired", http.StatusTemporaryRedirect)
+			return c.Redirect(h.accountURL()+"?error=link_expired", http.StatusTemporaryRedirect)
 		}
 		linkValue = ticket
 	}
@@ -419,11 +498,11 @@ func (h *AuthHandler) finishOAuth(c *fiber.Ctx, provider string, exchange func(c
 	if linkTicket != "" {
 		claims, err := h.pasetoSvc.VerifySession(c.Context(), linkTicket, auth.PurposeOAuthLink)
 		if err != nil {
-			return c.Redirect(frontendURL+"/settings?error=link_expired", http.StatusTemporaryRedirect)
+			return c.Redirect(h.accountURL()+"?error=link_expired", http.StatusTemporaryRedirect)
 		}
 		linkUserID, err := uuid.Parse(claims.ID)
 		if err != nil {
-			return c.Redirect(frontendURL+"/settings?error=link_expired", http.StatusTemporaryRedirect)
+			return c.Redirect(h.accountURL()+"?error=link_expired", http.StatusTemporaryRedirect)
 		}
 		if linkErr := h.authSvc.LinkOAuthAccount(c.Context(), linkUserID, userInfo); linkErr != nil {
 			errCode := "link_failed"
@@ -432,9 +511,9 @@ func (h *AuthHandler) finishOAuth(c *fiber.Ctx, provider string, exchange func(c
 			} else {
 				log.Printf("[Auth] %s link failed: %v", provider, linkErr)
 			}
-			return c.Redirect(frontendURL+"/settings?error="+errCode, http.StatusTemporaryRedirect)
+			return c.Redirect(h.accountURL()+"?error="+errCode, http.StatusTemporaryRedirect)
 		}
-		return c.Redirect(frontendURL+"/settings?linked="+provider, http.StatusTemporaryRedirect)
+		return c.Redirect(h.accountURL()+"?linked="+provider, http.StatusTemporaryRedirect)
 	}
 
 	user, err := h.authSvc.ResolveOAuthUser(c.Context(), userInfo)
