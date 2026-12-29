@@ -441,6 +441,65 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /v1/auth/delete-account:
+    post:
+      summary: Permanently delete the caller's account
+      description: Removes the profile, uploaded picture, connected accounts, sessions, roles, reactions, pastes, and comments together with the replies to them. This cannot be undone.
+      operationId: deleteAccount
+      tags:
+        - Authentication
+      security:
+        - PasetoAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - username
+              properties:
+                username:
+                  type: string
+                  description: Must repeat the account's username
+                password:
+                  type: string
+                  description: Required when the account has a password
+                code:
+                  type: string
+                  description: Authenticator code, required when the account has 2FA but no password
+      responses:
+        '200':
+          description: Account deleted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenericSuccessResponse'
+        '400':
+          description: Wrong username, password or code
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Superadmin accounts cannot be deleted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Too many attempts
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /v1/auth/password:
     post:
       summary: Set or change account password
