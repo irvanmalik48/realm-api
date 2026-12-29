@@ -219,6 +219,15 @@ type Verify2FARequest struct {
 	Code      string `json:"code"`
 }
 
+// AvatarFilename is the name under which uploaded profile pictures are stored.
+const AvatarFilename = "avatar"
+
+type DeleteAccountRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password,omitempty"`
+	Code     string `json:"code,omitempty"`
+}
+
 type Disable2FARequest struct {
 	Code     string `json:"code,omitempty"`
 	Password string `json:"password,omitempty"`
