@@ -155,6 +155,12 @@ func contains(networks []netip.Prefix, addr netip.Addr) bool {
 	return false
 }
 
+// AppID returns the client id in a HeaderApp value, without checking the secret.
+func AppID(header string) string {
+	id, _, _ := basicAuth(header)
+	return id
+}
+
 func basicAuth(header string) (id, secret string, ok bool) {
 	const scheme = "Basic "
 	if len(header) < len(scheme) || len(header) > 1024 || !strings.EqualFold(header[:len(scheme)], scheme) {
