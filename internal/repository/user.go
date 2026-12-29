@@ -730,10 +730,25 @@ func (r *userRepository) ListUsers(ctx context.Context, search, provider string,
 	return dtos, total, nil
 }
 
+// isSuperadmin covers both the legacy admin table and the superadmin role.
+func (r *userRepository) isSuperadmin(ctx context.Context, id uuid.UUID) (bool, error) {
+	var superadmin bool
+	err := r.db.Pool.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM admin_users WHERE user_id = $1 AND is_superadmin)
+			OR EXISTS (SELECT 1 FROM authz_role_assignments ra JOIN authz_roles ro ON ro.id = ra.role_id
+				WHERE ra.user_id = $1 AND ro.key = $2)`, id, SuperadminRoleKey).Scan(&superadmin)
+	if err != nil {
+		return false, fmt.Errorf("failed to check superadmin status: %w", err)
+	}
+	return superadmin, nil
+}
+
 func (r *userRepository) DeleteUser(ctx context.Context, id uuid.UUID) error {
-	var isSuperadmin bool
-	err := r.db.Pool.QueryRow(ctx, `SELECT is_superadmin FROM admin_users WHERE user_id = $1`, id).Scan(&isSuperadmin)
-	if err == nil && isSuperadmin {
+	superadmin, err := r.isSuperadmin(ctx, id)
+	if err != nil {
+		return err
+	}
+	if superadmin {
 		return errors.New("cannot delete superadmin user")
 	}
 
@@ -842,9 +857,11 @@ func (r *userRepository) UpdateUser(ctx context.Context, id uuid.UUID, input mod
 	}
 
 	if input.IsActive != nil && !*input.IsActive {
-		var isSuperadmin bool
-		err := r.db.Pool.QueryRow(ctx, `SELECT is_superadmin FROM admin_users WHERE user_id = $1`, id).Scan(&isSuperadmin)
-		if err == nil && isSuperadmin {
+		superadmin, err := r.isSuperadmin(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if superadmin {
 			return nil, errors.New("cannot deactivate a superadmin account")
 		}
 	}
