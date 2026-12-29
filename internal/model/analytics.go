@@ -13,7 +13,8 @@ type TrackEventRequest struct {
 	UserAgent        string `json:"user_agent,omitempty"`
 	SessionID        string `json:"session_id,omitempty"`
 	ScreenResolution string `json:"screen_resolution,omitempty"`
-	IPHash           string `json:"ip_hash,omitempty"`
+	// IPHash is accepted from older clients but ignored; the API derives it itself.
+	IPHash string `json:"ip_hash,omitempty"`
 }
 
 // PageView represents an individual pageview record in the database.
