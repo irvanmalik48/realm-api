@@ -8,7 +8,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/irvanmalik48/realm-api/internal/clientip"
 	"github.com/irvanmalik48/realm-api/internal/model"
+	"github.com/irvanmalik48/realm-api/internal/ratelimit"
 	"github.com/irvanmalik48/realm-api/internal/repository"
 	"github.com/irvanmalik48/realm-api/internal/security"
 )
@@ -22,12 +24,18 @@ var (
 	ErrInvalidExpiry     = errors.New("invalid paste expiration: use burn, never, 10m, 1h, 1d, 7d, 30d or a future time")
 	ErrPasswordRequired  = security.ErrPasswordRequired
 	ErrInvalidPassword   = security.ErrInvalidPassword
+	ErrPastePasswordLong = errors.New("paste password cannot be longer than 1024 bytes")
+	ErrTooManyGuesses    = errors.New("too many wrong passwords for this paste; wait a minute and try again")
+	ErrPasteQuota        = errors.New("too much text was pasted from your address; please try again later")
+	// ErrBusy is returned when a request waited too long for a scarce resource.
+	ErrBusy = errors.New("the server is busy; please try again in a moment")
 )
 
 const (
 	maxPasteSizeBytes   = 10 * 1024 * 1024 // 10MB limit for text snippet
 	maxPasteTitleLength = 255              // pastes.title column
 	maxPasteSyntaxLen   = 50               // pastes.syntax column
+	maxPastePasswordLen = 1024
 
 	// Expired pastes stay for a while so their links answer "expired" instead of "not found".
 	expiredPasteRetention = 7 * 24 * time.Hour
@@ -36,7 +44,8 @@ const (
 // IsPasteInputError reports whether err means the caller sent an invalid paste.
 func IsPasteInputError(err error) bool {
 	return errors.Is(err, ErrEmptyPasteContent) || errors.Is(err, ErrPasteNotText) ||
-		errors.Is(err, ErrPasteTitleTooLong) || errors.Is(err, ErrInvalidSyntax) || errors.Is(err, ErrInvalidExpiry)
+		errors.Is(err, ErrPasteTitleTooLong) || errors.Is(err, ErrInvalidSyntax) || errors.Is(err, ErrInvalidExpiry) ||
+		errors.Is(err, ErrPastePasswordLong)
 }
 
 type PasteService interface {
@@ -58,17 +67,23 @@ const (
 )
 
 type pasteService struct {
-	repo repository.PasteRepository
+	repo    repository.PasteRepository
+	limiter *ratelimit.Limiter
 	// viewSlots bounds in-flight background view-count updates so a slow
 	// database cannot accumulate one goroutine per page view.
 	viewSlots chan struct{}
 }
 
-func NewPasteService(repo repository.PasteRepository) PasteService {
-	return &pasteService{
+// NewPasteService builds the service. With a limiter, wrong paste passwords are limited.
+func NewPasteService(repo repository.PasteRepository, limiter ...*ratelimit.Limiter) PasteService {
+	s := &pasteService{
 		repo:      repo,
 		viewSlots: make(chan struct{}, maxPendingViewUpdates),
 	}
+	if len(limiter) > 0 {
+		s.limiter = limiter[0]
+	}
+	return s
 }
 
 // incrementViewsAsync records a view in the background with a timeout,
@@ -164,10 +179,23 @@ func (s *pasteService) CreatePaste(ctx context.Context, req *model.CreatePasteRe
 		}
 	}
 
+	client, _ := clientip.FromContext(ctx)
+	if wait, ok := s.limiter.CheckAmount(client, len(content), ratelimit.PasteBytes); !ok {
+		return nil, &ratelimit.Exceeded{Reason: ErrPasteQuota, Wait: wait}
+	}
+
 	isEncrypted := false
 	storedContent := content
 	if password := strings.TrimSpace(req.Password); password != "" {
+		if len(password) > maxPastePasswordLen {
+			return nil, ErrPastePasswordLong
+		}
+		release, ok := security.AcquireKDF(ctx)
+		if !ok {
+			return nil, ErrBusy
+		}
 		encryptedPayload, err := security.EncryptPaste(content, password)
+		release()
 		if err != nil {
 			return nil, err
 		}
@@ -244,7 +272,7 @@ func (s *pasteService) readPaste(ctx context.Context, slug, password string, hol
 			return p, nil
 		}
 
-		decrypted, err := security.DecryptPaste(p.Content, password)
+		decrypted, err := s.decrypt(ctx, p, password)
 		if err != nil {
 			return nil, err
 		}
@@ -266,6 +294,34 @@ func (s *pasteService) readPaste(ctx context.Context, slug, password string, hol
 
 	s.incrementViewsAsync(ctx, slug)
 	return p, nil
+}
+
+// decrypt opens a protected paste. Wrong passwords count per caller and paste, so nobody
+// can lock other readers out.
+func (s *pasteService) decrypt(ctx context.Context, p *model.Paste, password string) (string, error) {
+	if len(password) > maxPastePasswordLen {
+		return "", ErrInvalidPassword
+	}
+	rule := ratelimit.PastePerClient
+	if client, _ := clientip.FromContext(ctx); !client.Vouched {
+		rule = ratelimit.PasteShared
+	}
+	attempt := ratelimit.Attempt{Key: "paste|" + p.Slug + "|" + clientKey(ctx), Rule: rule}
+	if err := s.limiter.Guess(ErrTooManyGuesses, attempt); err != nil {
+		return "", err
+	}
+	release, ok := security.AcquireKDF(ctx)
+	if !ok {
+		s.limiter.Correct(attempt)
+		return "", ErrBusy
+	}
+	defer release()
+	content, err := security.DecryptPaste(p.Content, password)
+	if err != nil {
+		return "", err
+	}
+	s.limiter.Correct(attempt)
+	return content, nil
 }
 
 func (s *pasteService) GetRawContent(ctx context.Context, slug string, password string) (string, error) {
