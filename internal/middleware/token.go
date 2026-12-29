@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/google/uuid"
@@ -65,7 +66,7 @@ func RequireToken(svc service.TokenService, limiter *auth.TokenRateLimiter, requ
 			c.Set("X-RateLimit-Reset", strconv.FormatInt(resetEpoch, 10))
 
 			if !allowed {
-				return handler.ErrorResponse(c, "Too many requests. Rate limit quota exceeded.", http.StatusTooManyRequests)
+				return handler.TooManyRequests(c, "Too many requests. Rate limit quota exceeded.", time.Until(time.Unix(resetEpoch, 0)))
 			}
 		}
 
@@ -128,7 +129,7 @@ func requireTokenOrUserAuth(svc service.TokenService, pasetoSvc auth.PasetoServi
 				c.Set("X-RateLimit-Reset", strconv.FormatInt(resetEpoch, 10))
 
 				if !allowed {
-					return handler.ErrorResponse(c, "Too many requests. Rate limit quota exceeded.", http.StatusTooManyRequests)
+					return handler.TooManyRequests(c, "Too many requests. Rate limit quota exceeded.", time.Until(time.Unix(resetEpoch, 0)))
 				}
 			}
 
@@ -201,7 +202,7 @@ func OptionalToken(svc service.TokenService, limiter *auth.TokenRateLimiter) fib
 				c.Set("X-RateLimit-Reset", strconv.FormatInt(resetEpoch, 10))
 
 				if !allowed {
-					return handler.ErrorResponse(c, "Too many requests. Rate limit quota exceeded.", http.StatusTooManyRequests)
+					return handler.TooManyRequests(c, "Too many requests. Rate limit quota exceeded.", time.Until(time.Unix(resetEpoch, 0)))
 				}
 			}
 		}
