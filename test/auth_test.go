@@ -235,6 +235,10 @@ func (m *mockUserRepo) ListUsers(ctx context.Context, search, provider string, l
 	return dtos, len(dtos), nil
 }
 
+func (m *mockUserRepo) DeleteAccount(ctx context.Context, id uuid.UUID) (*uuid.UUID, error) {
+	return nil, m.DeleteUser(ctx, id)
+}
+
 func (m *mockUserRepo) DeleteUser(ctx context.Context, id uuid.UUID) error {
 	u, ok := m.usersByID[id]
 	if !ok {
