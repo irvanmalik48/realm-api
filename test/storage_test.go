@@ -115,6 +115,11 @@ func (m *mockAdminRepo) GetByUserID(ctx context.Context, userID uuid.UUID) (*mod
 	return nil, repository.ErrAdminNotFound
 }
 
+func (m *mockAdminRepo) HoldsPrivileges(_ context.Context, userID uuid.UUID) (bool, error) {
+	_, ok := m.admins[userID]
+	return ok, nil
+}
+
 func (m *mockAdminRepo) GetByID(ctx context.Context, id uuid.UUID) (*model.AdminUser, error) {
 	for _, a := range m.admins {
 		if a.ID == id {
