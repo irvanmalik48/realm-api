@@ -387,6 +387,60 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /v1/auth/avatar:
+    post:
+      summary: Upload a profile picture
+      description: Stores the image and sets it as the caller's avatar. Open to every account; limited to 10 uploads per 10 minutes.
+      operationId: uploadAvatar
+      tags:
+        - Authentication
+      security:
+        - PasetoAuth: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - file
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: PNG, JPEG, GIF or WebP image, at most 2 MB and 4096x4096 pixels
+      responses:
+        '200':
+          description: Profile picture updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProfileResponse'
+        '400':
+          description: Missing file or not a supported image
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: Picture larger than 2 MB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Too many uploads
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /v1/auth/password:
     post:
       summary: Set or change account password
