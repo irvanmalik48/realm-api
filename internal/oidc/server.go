@@ -17,8 +17,8 @@ import (
 
 	jose "github.com/go-jose/go-jose/v4"
 	"github.com/google/uuid"
-	"github.com/irvanmalik48/realm-api/internal/auth"
 	"github.com/irvanmalik48/realm-api/internal/database"
+	"github.com/irvanmalik48/realm-api/internal/ratelimit"
 	"github.com/irvanmalik48/realm-api/internal/repository"
 	"github.com/irvanmalik48/realm-api/internal/service"
 	"github.com/zitadel/oidc/v3/pkg/oidc"
@@ -28,7 +28,7 @@ import (
 
 // Options configures the provider.
 type Options struct {
-	Limiter        *auth.TokenRateLimiter
+	Limiter        *ratelimit.Limiter
 	Issuer         string
 	Secret         string
 	PortalURL      string
@@ -43,7 +43,7 @@ type Server struct {
 	storage           *Storage
 	keys              *keyStore
 	auth              service.AuthService
-	limiter           *auth.TokenRateLimiter
+	limiter           *ratelimit.Limiter
 	issuer            string
 	portalURL         string
 	portalClientID    string
@@ -72,7 +72,7 @@ func New(ctx context.Context, opts *Options, db *database.DB, users repository.U
 	}
 	limiter := opts.Limiter
 	if limiter == nil {
-		limiter = auth.NewTokenRateLimiter()
+		limiter = ratelimit.New()
 	}
 
 	s := &Server{
