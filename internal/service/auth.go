@@ -50,6 +50,8 @@ var (
 	Err2FANoPendingSecret  = errors.New("no 2fa secret found; please initiate setup first")
 	Err2FASetupCodeInvalid = errors.New("invalid verification code; please check your authenticator app and try again")
 	Err2FANotEnabled       = errors.New("two-factor authentication is not currently enabled")
+	ErrDeleteUsername      = errors.New("the username does not match your account")
+	ErrDeleteDenied        = errors.New("incorrect password or code")
 	Err2FADisableDenied    = errors.New("invalid confirmation code or password")
 	ErrSessionRequired     = errors.New("an authenticated session is required")
 )
@@ -83,6 +85,10 @@ type AuthService interface {
 	Setup2FA(ctx context.Context, userID uuid.UUID) (*model.Setup2FAResponse, error)
 	Enable2FA(ctx context.Context, userID uuid.UUID, code, secret string) (*model.Enable2FAResponse, error)
 	Disable2FA(ctx context.Context, userID uuid.UUID, code, password string) error
+	// DeleteAccount permanently deletes the caller's account. The username must be repeated,
+	// and the password (or, without one, a 2FA code) proves it is them. It returns the
+	// profile picture's stored file when it should be removed too.
+	DeleteAccount(ctx context.Context, userID uuid.UUID, input model.DeleteAccountRequest) (avatarFile *uuid.UUID, err error)
 	Verify2FA(ctx context.Context, tempToken, code string) (*model.AuthResponse, error)
 	// IssueSessionForUser creates a fresh login session for an already-authenticated user (OAuth exchange).
 	IssueSessionForUser(ctx context.Context, userID uuid.UUID) (*model.AuthResponse, error)
@@ -840,6 +846,41 @@ func (s *authService) Enable2FA(ctx context.Context, userID uuid.UUID, code, _ s
 		Message:       "Two-factor authentication has been enabled successfully",
 		RecoveryCodes: recoveryCodes,
 	}, nil
+}
+
+func (s *authService) DeleteAccount(ctx context.Context, userID uuid.UUID, input model.DeleteAccountRequest) (*uuid.UUID, error) {
+	if s.userRepo == nil {
+		return nil, ErrDatabaseUnavailable
+	}
+	if allowed, _, _ := s.attempts.Allow("delete-account:"+userID.String(), twoFactorAttemptsPerMin); !allowed {
+		return nil, Err2FATooManyAttempts
+	}
+	user, err := s.userRepo.GetByID(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.EqualFold(strings.TrimSpace(input.Username), user.Username) {
+		return nil, ErrDeleteUsername
+	}
+
+	switch {
+	case user.PasswordHash != nil && *user.PasswordHash != "":
+		if bcrypt.CompareHashAndPassword([]byte(*user.PasswordHash), []byte(input.Password)) != nil {
+			return nil, ErrDeleteDenied
+		}
+	case user.TwoFactorEnabled && user.TwoFactorSecret != nil:
+		if !s.acceptTOTP(userID, input.Code, *user.TwoFactorSecret) {
+			return nil, ErrDeleteDenied
+		}
+	}
+
+	avatarFile, err := s.userRepo.DeleteAccount(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	// Its sessions are gone with it; drop what is still cached
+	s.pasetoSvc.ForgetAllSessions()
+	return avatarFile, nil
 }
 
 func (s *authService) Disable2FA(ctx context.Context, userID uuid.UUID, code, password string) error {
