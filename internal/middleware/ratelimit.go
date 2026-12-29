@@ -2,6 +2,8 @@ package middleware
 
 import (
 	"net/netip"
+	"net/url"
+	"strings"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/irvanmalik48/realm-api/internal/clientip"
@@ -14,10 +16,32 @@ import (
 func ResolveClient(resolver *clientip.Resolver) fiber.Handler {
 	return func(c *fiber.Ctx) error {
 		peer, _ := netip.AddrFromSlice(c.Context().RemoteIP())
-		client := resolver.Resolve(c.Context(), peer, func(name string) string { return c.Get(name) })
+		login := oauthClient(c)
+		client := resolver.Resolve(c.Context(), peer, func(name string) string {
+			value := c.Get(name)
+			// An app names visitors for its own token calls only
+			if name == clientip.HeaderApp && login != "" && clientip.AppID(value) != login {
+				return ""
+			}
+			return value
+		})
 		clientip.SetLocal(c.Locals, client)
 		return c.Next()
 	}
+}
+
+// oauthClient is the client id that a call to a token endpoint signs in with, if any.
+func oauthClient(c *fiber.Ctx) string {
+	if c.Method() != fiber.MethodPost || !strings.HasPrefix(strings.ToLower(c.Path()), "/oauth2/") {
+		return ""
+	}
+	if id := clientip.AppID(c.Get(fiber.HeaderAuthorization)); id != "" {
+		if plain, err := url.QueryUnescape(id); err == nil {
+			return plain
+		}
+		return id
+	}
+	return c.FormValue("client_id")
 }
 
 // Client returns what ResolveClient found.
