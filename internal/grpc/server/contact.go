@@ -2,91 +2,62 @@ package server
 
 import (
 	"context"
+	"errors"
 	"log"
 	"regexp"
 	"strings"
-
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/irvanmalik48/realm-api/internal/clientip"
 	"github.com/irvanmalik48/realm-api/internal/model"
+	"github.com/irvanmalik48/realm-api/internal/ratelimit"
 	"github.com/irvanmalik48/realm-api/internal/repository"
 	"github.com/irvanmalik48/realm-api/internal/service"
 	realmv1 "github.com/irvanmalik48/realm-api/pkg/pb/realm/v1"
-	"golang.org/x/time/rate"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
 var emailRegex = regexp.MustCompile(`^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$`)
 
-type contactIPLimiter struct {
-	limiter  *rate.Limiter
-	lastSeen time.Time
-}
-
-const (
-	// A contact limiter refills completely after 10 idle minutes (5 tokens at 1 per 2 minutes),
-	// so an entry idle that long is equivalent to a fresh one and can be dropped.
-	contactLimiterIdleTTL   = 10 * time.Minute
-	contactLimiterSweepGap  = 1 * time.Minute
-	contactLimiterMaxTotals = 10000
-)
+var errTooManyMessages = errors.New("too many contact requests; please try again later")
 
 type ContactServer struct {
 	realmv1.UnimplementedContactServiceServer
-	lastSweep  time.Time
 	contactSvc service.ContactService
 	adminRepo  repository.AdminRepository
-	limiters   map[string]*contactIPLimiter
-	mu         sync.Mutex
+	limiter    *ratelimit.Limiter
 }
 
-func NewContactServer(contactSvc service.ContactService, adminRepo repository.AdminRepository) *ContactServer {
-	return &ContactServer{
-		contactSvc: contactSvc,
-		adminRepo:  adminRepo,
-		limiters:   make(map[string]*contactIPLimiter),
-	}
+// NewContactServer builds the server. limiter should be the one REST uses.
+func NewContactServer(contactSvc service.ContactService, adminRepo repository.AdminRepository, limiter *ratelimit.Limiter) *ContactServer {
+	return &ContactServer{contactSvc: contactSvc, adminRepo: adminRepo, limiter: limiter}
 }
 
-func (s *ContactServer) isAllowed(ip string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	now := time.Now()
-	// Time-gated sweep keeps the map small without scanning it on every request.
-	if now.Sub(s.lastSweep) >= contactLimiterSweepGap {
-		s.lastSweep = now
-		for k, v := range s.limiters {
-			if now.Sub(v.lastSeen) > contactLimiterIdleTTL {
-				delete(s.limiters, k)
-			}
-		}
+// allow limits messages per visitor when a known app names one. Any other caller counts by
+// its own address, with room for a site that forwards messages from several visitors.
+func (s *ContactServer) allow(ctx context.Context) error {
+	client, _ := clientip.FromContext(ctx)
+	if client.App == "" {
+		return s.limiter.Guess(errTooManyMessages, ratelimit.Attempt{
+			Key: "contact-relay|" + client.Key(), Rule: ratelimit.ContactRelay,
+		})
 	}
-
-	entry, exists := s.limiters[ip]
-	if !exists {
-		// Hard cap: evict the least recently seen entry before adding a new one.
-		if len(s.limiters) >= contactLimiterMaxTotals {
-			var oldestKey string
-			var oldest time.Time
-			for k, v := range s.limiters {
-				if oldestKey == "" || v.lastSeen.Before(oldest) {
-					oldestKey, oldest = k, v.lastSeen
-				}
-			}
-			delete(s.limiters, oldestKey)
-		}
-		// 5 requests per 10 minutes = 1 token per 2 minutes, burst 5
-		lim := rate.NewLimiter(rate.Every(2*time.Minute), 5)
-		entry = &contactIPLimiter{limiter: lim, lastSeen: now}
-		s.limiters[ip] = entry
+	if wait, ok := s.limiter.Check(client, "", ratelimit.Contact); !ok {
+		return &ratelimit.Exceeded{Reason: errTooManyMessages, Wait: wait}
 	}
-	entry.lastSeen = now
+	return nil
+}
 
-	return entry.limiter.Allow()
+// senderAddr is the address shown next to the message. The one in the request can be made
+// up, so it is only a hint for callers that do not send the client headers yet.
+func senderAddr(ctx context.Context, claimed string) string {
+	client, _ := clientip.FromContext(ctx)
+	if addr := clientip.ParsePeer(claimed); addr.IsValid() && !client.Vouched {
+		return addr.String()
+	}
+	return client.String()
 }
 
 func (s *ContactServer) SendMessage(ctx context.Context, req *realmv1.SendMessageRequest) (*realmv1.SendMessageResponse, error) {
@@ -129,18 +100,11 @@ func (s *ContactServer) SendMessage(ctx context.Context, req *realmv1.SendMessag
 		Honeypot: gotcha,
 	}
 
-	ipAddress := req.GetIpAddress()
-	if ipAddress == "" {
-		ipAddress = "127.0.0.1"
+	if err := s.allow(ctx); err != nil {
+		return nil, err
 	}
 
-	if !s.isAllowed(ipAddress) {
-		return nil, status.Error(codes.ResourceExhausted, "Too many contact requests. Please try again later.")
-	}
-
-	userAgent := req.GetUserAgent()
-
-	if _, err := s.contactSvc.SendMessage(ctx, submission, ipAddress, userAgent); err != nil {
+	if _, err := s.contactSvc.SendMessage(ctx, submission, senderAddr(ctx, req.GetIpAddress()), req.GetUserAgent()); err != nil {
 		log.Printf("[Contact gRPC] Failed to save message: %v\n", err)
 		return nil, status.Error(codes.Internal, "Failed to save message")
 	}
