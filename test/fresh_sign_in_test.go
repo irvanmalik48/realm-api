@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
 	"testing"
@@ -250,5 +251,69 @@ func TestVisitorHeadersBesideOtherCredentials(t *testing.T) {
 	}
 	if got := refresh(quiet, e.appID, e.appSecret, false); got != http.StatusOK {
 		t.Errorf("another visitor's refresh: %d", got)
+	}
+}
+
+// TestPortalSignInRoutesCountVisitors checks the two general limits in front of the sign-in
+// API: with both headers they count the visitor, with only the address they cannot.
+func TestPortalSignInRoutesCountVisitors(t *testing.T) {
+	e := setupOIDC(t)
+	limiter := ratelimit.New()
+	t.Cleanup(limiter.Close)
+	app := oidcApp(t, e, limiter)
+	var portalID string
+	if err := e.db.Pool.QueryRow(e.ctx, `SELECT id FROM oidc_clients WHERE name = 'Portal' AND id LIKE 'portal-%' ORDER BY created_at DESC LIMIT 1`).Scan(&portalID); err != nil {
+		t.Fatal(err)
+	}
+	call := func(route, visitor string, both bool) int {
+		t.Helper()
+		method, body := http.MethodGet, ""
+		if strings.HasPrefix(route, "/v1/oidc/login/") {
+			method, body = http.MethodPost, `{"auth_request_id":"`+uuid.NewString()+`"}`
+		}
+		req := httptest.NewRequest(method, route, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.SetBasicAuth(portalID, e.portalSecret)
+		req.Header.Set(clientip.HeaderVisitor, visitor)
+		if both {
+			req.Header.Set(clientip.HeaderApp, appAuth(portalID, e.portalSecret))
+		}
+		resp, err := app.Test(req, 10000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	busy := clientip.Client{}.Vouch(portalID, "203.0.113.1")
+	// app.Test connects from 0.0.0.0
+	address := clientip.Client{Addr: netip.IPv4Unspecified()}
+	limited := func(client clientip.Client, policy ratelimit.Policy, send func() int) bool {
+		for range 20 {
+			for spent := true; spent; {
+				_, spent = limiter.Check(client, "", policy)
+			}
+			if send() == http.StatusTooManyRequests {
+				return true
+			}
+		}
+		return false
+	}
+	routes := []string{"/v1/oidc/login/password", "/v1/oidc/login/2fa", "/v1/oidc/auth-requests/" + uuid.NewString()}
+	for _, policy := range []ratelimit.Policy{ratelimit.Overall, ratelimit.Backchannel} {
+		for _, route := range routes {
+			if !limited(busy, policy, func() int { return call(route, "203.0.113.1", true) }) {
+				t.Errorf("%s: %s does not count the visitor", route, policy.Name)
+			}
+			if got := call(route, "203.0.113.2", true); got == http.StatusTooManyRequests {
+				t.Errorf("%s: one visitor's %s stopped another", route, policy.Name)
+			}
+			if !limited(address, policy, func() int { return call(route, "203.0.113.3", false) }) {
+				t.Errorf("%s: %s counted a visitor named without %s", route, policy.Name, clientip.HeaderApp)
+			}
+			if got := call(route, "203.0.113.4", true); got == http.StatusTooManyRequests {
+				t.Errorf("%s: %s of the address stopped a named visitor", route, policy.Name)
+			}
+		}
 	}
 }
