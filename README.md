@@ -145,7 +145,7 @@ Enabled when `OIDC_ISSUER` is set. Only the authorization code flow with S256 PK
 - `GET /oidc/login`, `GET /oidc/login/complete`: Browser steps that bind a sign-in to the browser that started it and open the SSO session.
 - `GET /v1/oidc/auth-requests/{id}`, `POST /v1/oidc/login/password`, `POST /v1/oidc/login/2fa`: Login API for realm-portal's server, authenticated with the portal's client credentials.
 
-Google and GitHub sign-in (when their credentials are configured) is offered on the portal's sign-in page through `GET /v1/auth/{google,github}?oidc=<request id>`, reusing the existing callback URLs; accounts with 2FA still enter their code afterwards.
+Google and GitHub sign-in (when their credentials are configured) is offered on the portal's sign-in page through `GET /v1/auth/{google,github}?oidc=<request id>`, reusing the existing callback URLs (add `&display=popup` when it runs in a popup window); accounts with 2FA still enter their code afterwards.
 
 Access tokens from the provider are also accepted as `Authorization: Bearer` credentials on gRPC and on every REST route that accepts a PASETO session.
 
