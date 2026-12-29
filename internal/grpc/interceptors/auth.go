@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/irvanmalik48/realm-api/internal/auth"
@@ -92,8 +93,8 @@ func authenticate(ctx context.Context, pasetoSvc auth.PasetoService, tokenSvc se
 			tokenRecord, err := tokenSvc.Verify(ctx, rawToken)
 			if err == nil && tokenRecord != nil {
 				if tokenLimiter != nil {
-					if allowed, _, _ := tokenLimiter.Allow(tokenRecord.ID.String(), tokenRecord.RateLimitRPM); !allowed {
-						return ctx, status.Error(codes.ResourceExhausted, "Rate limit exceeded for API token")
+					if allowed, _, reset := tokenLimiter.Allow(tokenRecord.ID.String(), tokenRecord.RateLimitRPM); !allowed {
+						return ctx, TooManyRequests(ctx, "Rate limit exceeded for API token", time.Until(time.Unix(reset, 0)))
 					}
 				}
 				ctx = context.WithValue(ctx, apiTokenKey, tokenRecord)
