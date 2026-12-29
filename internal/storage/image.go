@@ -25,6 +25,14 @@ var (
 	ErrImageTooLarge = errors.New("image dimensions exceed maximum allowed dimensions (max 4096x4096)")
 )
 
+// imageSlots bounds how many images are held in memory as pixels, at 64 MB or more each.
+var imageSlots = make(chan struct{}, 4)
+
+func holdImageSlot() (release func()) {
+	imageSlots <- struct{}{}
+	return func() { <-imageSlots }
+}
+
 type ImageInfo struct {
 	Blurhash string
 	Width    int
@@ -61,6 +69,8 @@ func ProcessImage(reader io.Reader) (*ImageInfo, error) {
 	if cfg.Width > MaxImageDimension || cfg.Height > MaxImageDimension || (cfg.Width*cfg.Height) > MaxImagePixels {
 		return nil, fmt.Errorf("%w: %dx%d", ErrImageTooLarge, cfg.Width, cfg.Height)
 	}
+
+	defer holdImageSlot()()
 
 	// 2. Decode pixels now that dimensions are verified safe
 	img, _, err := image.Decode(bytes.NewReader(data))
@@ -107,6 +117,8 @@ func EncodeToWebP(src io.Reader, dst io.Writer) error {
 	if cfg.Width > MaxImageDimension || cfg.Height > MaxImageDimension || (cfg.Width*cfg.Height) > MaxImagePixels {
 		return fmt.Errorf("%w: %dx%d", ErrImageTooLarge, cfg.Width, cfg.Height)
 	}
+
+	defer holdImageSlot()()
 
 	img, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
