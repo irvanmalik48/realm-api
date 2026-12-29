@@ -56,6 +56,7 @@ type UserRepository interface {
 	CreateSession(ctx context.Context, sessionID string, userID uuid.UUID, expiresAt time.Time) error
 	GetSessionState(ctx context.Context, sessionID string) (*model.SessionState, error)
 	GetUserActive(ctx context.Context, userID uuid.UUID) (bool, error)
+	SessionStartedAt(ctx context.Context, sessionID string, userID uuid.UUID) (time.Time, error)
 	RevokeSession(ctx context.Context, sessionID string, userID uuid.UUID) error
 	RevokeUserSessions(ctx context.Context, userID uuid.UUID, exceptSessionID string) error
 }
@@ -563,6 +564,30 @@ func (r *userRepository) GetSessionState(ctx context.Context, sessionID string) 
 		return nil, fmt.Errorf("failed to query session: %w", err)
 	}
 	return &st, nil
+}
+
+// SessionStartedAt is when the user signed in to the session: the last time they proved who
+// they are, which refreshing tokens does not change.
+func (r *userRepository) SessionStartedAt(ctx context.Context, sessionID string, userID uuid.UUID) (time.Time, error) {
+	query := `SELECT created_at FROM user_sessions WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL`
+	var id any = sessionID
+	if raw, ok := strings.CutPrefix(sessionID, auth.SSOSessionPrefix); ok {
+		parsed, err := uuid.Parse(raw)
+		if err != nil {
+			return time.Time{}, ErrSessionNotFound
+		}
+		id = parsed
+		query = `SELECT auth_time FROM oidc_sessions WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL`
+	}
+	var at time.Time
+	err := r.db.Pool.QueryRow(ctx, query, id, userID).Scan(&at)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, ErrSessionNotFound
+	}
+	if err != nil {
+		return time.Time{}, fmt.Errorf("failed to query session start: %w", err)
+	}
+	return at, nil
 }
 
 func (r *userRepository) GetUserActive(ctx context.Context, userID uuid.UUID) (bool, error) {
