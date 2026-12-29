@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -16,8 +17,11 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+var uuidPattern = regexp.MustCompile(`(?i)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}`)
+
 var (
 	ErrUserNotFound         = errors.New("user not found")
+	ErrSuperadminAccount    = errors.New("superadmin accounts cannot be deleted")
 	ErrUserAlreadyExists    = errors.New("user with this email or username already exists")
 	ErrOAuthAccountLinked   = errors.New("this social account is already linked to another user")
 	ErrCannotUnlinkLastAuth = errors.New("cannot disconnect the only login method; set a password first")
@@ -44,6 +48,9 @@ type UserRepository interface {
 	ListUsers(ctx context.Context, search, provider string, limit, offset int) ([]model.UserDTO, int, error)
 	UpdateUser(ctx context.Context, id uuid.UUID, input model.UpdateUserInput) (*model.User, error)
 	DeleteUser(ctx context.Context, id uuid.UUID) error
+	// DeleteAccount removes a user at their own request, with everything they own. It returns
+	// the stored file of their profile picture when nobody else uses it.
+	DeleteAccount(ctx context.Context, id uuid.UUID) (avatarFile *uuid.UUID, err error)
 
 	// Server-side login sessions (also satisfies auth.SessionStore)
 	CreateSession(ctx context.Context, sessionID string, userID uuid.UUID, expiresAt time.Time) error
@@ -740,6 +747,64 @@ func (r *userRepository) DeleteUser(ctx context.Context, id uuid.UUID) error {
 		return ErrUserNotFound
 	}
 	return nil
+}
+
+func (r *userRepository) DeleteAccount(ctx context.Context, id uuid.UUID) (*uuid.UUID, error) {
+	tx, err := r.db.Pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to start account deletion: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var avatarURL string
+	var superadmin bool
+	err = tx.QueryRow(ctx, `
+		SELECT COALESCE(u.avatar_url, ''),
+			EXISTS (SELECT 1 FROM admin_users a WHERE a.user_id = u.id AND a.is_superadmin)
+			OR EXISTS (SELECT 1 FROM authz_role_assignments ra JOIN authz_roles ro ON ro.id = ra.role_id
+				WHERE ra.user_id = u.id AND ro.key = $2)
+		FROM users u WHERE u.id = $1 FOR UPDATE OF u`, id, SuperadminRoleKey).Scan(&avatarURL, &superadmin)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrUserNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to read account: %w", err)
+	}
+	if superadmin {
+		return nil, ErrSuperadminAccount
+	}
+
+	// Pastes would otherwise stay online without an owner; everything else cascades
+	for _, query := range []string{
+		`UPDATE admin_users SET created_by = NULL WHERE created_by = $1`,
+		`DELETE FROM pastes WHERE user_id = $1`,
+		`DELETE FROM users WHERE id = $1`,
+	} {
+		if _, err := tx.Exec(ctx, query, id); err != nil {
+			return nil, fmt.Errorf("failed to delete account: %w", err)
+		}
+	}
+
+	// People can set any address as their picture, so the file only goes when it was
+	// uploaded as one and no other account shows it
+	var avatarFile *uuid.UUID
+	if raw := uuidPattern.FindString(avatarURL); raw != "" {
+		var orphaned bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (SELECT 1 FROM files WHERE id = $1::uuid AND filename = $2)
+				AND NOT EXISTS (SELECT 1 FROM users WHERE avatar_url ILIKE '%' || $1::text || '%')`,
+			raw, model.AvatarFilename).Scan(&orphaned); err != nil {
+			return nil, fmt.Errorf("failed to check profile picture: %w", err)
+		}
+		if fileID, err := uuid.Parse(raw); err == nil && orphaned {
+			avatarFile = &fileID
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("failed to finish account deletion: %w", err)
+	}
+	return avatarFile, nil
 }
 
 func (r *userRepository) UpdateUser(ctx context.Context, id uuid.UUID, input model.UpdateUserInput) (*model.User, error) {
