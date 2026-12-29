@@ -8,6 +8,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/irvanmalik48/realm-api/internal/grpc/interceptors"
 	"github.com/irvanmalik48/realm-api/internal/model"
+	"github.com/irvanmalik48/realm-api/internal/ratelimit"
 	"github.com/irvanmalik48/realm-api/internal/repository"
 	"github.com/irvanmalik48/realm-api/internal/service"
 	realmv1 "github.com/irvanmalik48/realm-api/pkg/pb/realm/v1"
@@ -26,6 +27,12 @@ func NewPasteServer(pasteSvc service.PasteService, adminRepo repository.AdminRep
 		pasteSvc:  pasteSvc,
 		adminRepo: adminRepo,
 	}
+}
+
+// isRefusal reports whether the error interceptor has its own answer for err.
+func isRefusal(err error) bool {
+	var exceeded *ratelimit.Exceeded
+	return errors.As(err, &exceeded) || errors.Is(err, service.ErrBusy)
 }
 
 func mapPasteToProto(p *model.Paste) *realmv1.Paste {
@@ -127,6 +134,9 @@ func (s *PasteServer) CreatePaste(ctx context.Context, req *realmv1.CreatePasteR
 
 	created, err := s.pasteSvc.CreatePaste(ctx, createReq, userID)
 	if err != nil {
+		if isRefusal(err) {
+			return nil, err
+		}
 		if service.IsPasteInputError(err) || errors.Is(err, service.ErrPasteTooLarge) {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
@@ -148,6 +158,9 @@ func (s *PasteServer) GetPaste(ctx context.Context, req *realmv1.GetPasteRequest
 	}
 	p, err := read(ctx, slug, req.GetPassword())
 	if err != nil {
+		if isRefusal(err) {
+			return nil, err
+		}
 		if errors.Is(err, repository.ErrPasteNotFound) {
 			return nil, status.Error(codes.NotFound, "Paste not found")
 		}
@@ -171,6 +184,9 @@ func (s *PasteServer) GetRawPaste(ctx context.Context, req *realmv1.GetRawPasteR
 
 	content, err := s.pasteSvc.GetRawContent(ctx, slug, req.GetPassword())
 	if err != nil {
+		if isRefusal(err) {
+			return nil, err
+		}
 		if errors.Is(err, repository.ErrPasteNotFound) {
 			return nil, status.Error(codes.NotFound, "Paste not found")
 		}
