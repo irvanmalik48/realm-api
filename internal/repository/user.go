@@ -581,10 +581,34 @@ func (r *userRepository) RevokeSession(ctx context.Context, sessionID string, us
 	return nil
 }
 
+// RevokeUserSessions ends every login of the user except exceptSessionID: direct sessions,
+// single sign-on sessions with their tokens, and sign-ins that are not finished yet.
 func (r *userRepository) RevokeUserSessions(ctx context.Context, userID uuid.UUID, exceptSessionID string) error {
-	_, err := r.db.Pool.Exec(ctx,
-		`UPDATE user_sessions SET revoked_at = NOW() WHERE user_id = $1 AND id <> $2 AND revoked_at IS NULL`,
-		userID, exceptSessionID,
+	var keepSSO *uuid.UUID
+	if raw, ok := strings.CutPrefix(exceptSessionID, auth.SSOSessionPrefix); ok {
+		id, err := uuid.Parse(raw)
+		if err != nil {
+			return fmt.Errorf("invalid session id: %w", err)
+		}
+		keepSSO = &id
+	}
+	_, err := r.db.Pool.Exec(ctx, `
+		WITH direct AS (
+			UPDATE user_sessions SET revoked_at = NOW()
+			WHERE user_id = $1 AND id <> $2 AND revoked_at IS NULL
+		), sso AS (
+			UPDATE oidc_sessions SET revoked_at = NOW()
+			WHERE user_id = $1 AND id IS DISTINCT FROM $3::uuid AND revoked_at IS NULL
+		), refresh AS (
+			UPDATE oidc_refresh_tokens SET revoked_at = NOW()
+			WHERE user_id = $1 AND (session_id IS NULL OR session_id IS DISTINCT FROM $3::uuid) AND revoked_at IS NULL
+		), pending AS (
+			DELETE FROM oidc_auth_requests
+			WHERE (user_id = $1 OR pending_user_id = $1) AND (session_id IS NULL OR session_id IS DISTINCT FROM $3::uuid)
+		)
+		UPDATE oidc_access_tokens SET revoked_at = NOW()
+		WHERE user_id = $1 AND (session_id IS NULL OR session_id IS DISTINCT FROM $3::uuid) AND revoked_at IS NULL`,
+		userID, exceptSessionID, keepSSO,
 	)
 	if err != nil {
 		return fmt.Errorf("failed to revoke user sessions: %w", err)
