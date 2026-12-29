@@ -163,7 +163,7 @@ func (s *StorageServer) GetFile(req *realmv1.GetFileRequest, stream realmv1.Stor
 		rdr = readCloser
 	}
 
-	if rdr == nil || record == nil {
+	if rdr == nil || record == nil || !record.IsPublic {
 		return status.Error(codes.NotFound, "File reader unavailable")
 	}
 
