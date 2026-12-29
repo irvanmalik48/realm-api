@@ -9,6 +9,8 @@ import (
 type ErrorResponsePayload struct {
 	Error  string `json:"error"`
 	Status string `json:"status"`
+	// Code is set where apps have to react to one particular error.
+	Code string `json:"code,omitempty"`
 }
 
 type RootResponsePayload struct {
