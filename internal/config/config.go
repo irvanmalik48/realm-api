@@ -12,6 +12,9 @@ import (
 )
 
 type Config struct {
+	// TrustedProxies is a CIDR list; empty means loopback and private networks
+	TrustedProxies string
+
 	GitHubClientID         string
 	GitHubClientSecret     string
 	Environment            string
@@ -51,8 +54,6 @@ type Config struct {
 	SMTPPort               int
 	CacheRevalidateSeconds int
 	S3UsePathStyle         bool
-
-	TrustedProxies string // CIDR list; empty means loopback and private networks
 
 	// Paste limits for addresses without a verified visitor; 0 keeps the built-in number
 	PasteSharedPerMinute int
