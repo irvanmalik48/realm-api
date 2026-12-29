@@ -60,7 +60,7 @@ func newSecurityEnv(t *testing.T) *securityEnv {
 	pasetoSvc.SetSessionStore(repo)
 	authSvc := service.NewAuthService(repo, pasetoSvc)
 	oauth := &stubOAuth{}
-	hdlr := handler.NewAuthHandler(&config.Config{FrontendURL: "https://site.example"}, authSvc, oauth, pasetoSvc)
+	hdlr := handler.NewAuthHandler(&config.Config{FrontendURL: "https://site.example", PortalURL: "https://accounts.example"}, authSvc, oauth, pasetoSvc)
 
 	app := fiber.New()
 	v1 := app.Group("/v1/auth")
@@ -275,7 +275,7 @@ func TestSecurity_ForgedOAuthLinkCookieIsRejected(t *testing.T) {
 
 	// The old exploit: put the victim's raw user ID in the link cookie
 	loc := callbackRedirect(t, env, map[string]string{"oauth_link_github": victim.User.ID.String()})
-	if !strings.Contains(loc, "error=link_expired") {
+	if loc != "https://accounts.example/account?error=link_expired" {
 		t.Fatalf("forged link cookie must be rejected, redirected to %s", loc)
 	}
 	if accts := env.repo.oauthAccounts[victim.User.ID]; len(accts) != 0 {
@@ -296,7 +296,7 @@ func TestSecurity_OAuthLinkWithTicket(t *testing.T) {
 	}
 
 	loc := callbackRedirect(t, env, map[string]string{"oauth_link_github": body.Ticket})
-	if !strings.Contains(loc, "linked=github") {
+	if loc != "https://accounts.example/account?linked=github" {
 		t.Fatalf("expected successful link, redirected to %s", loc)
 	}
 	if len(env.repo.oauthAccounts[owner.User.ID]) != 1 {
