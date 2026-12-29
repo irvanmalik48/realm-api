@@ -36,8 +36,9 @@ type OAuthUserInfo struct {
 }
 
 type OAuthService interface {
-	GetGoogleAuthURL(state string) string
-	GetGitHubAuthURL(state string) string
+	// With pickAccount the provider asks which account to use, even when only one is signed in.
+	GetGoogleAuthURL(state string, pickAccount bool) string
+	GetGitHubAuthURL(state string, pickAccount bool) string
 	HandleGoogleCallback(ctx context.Context, code string) (*OAuthUserInfo, error)
 	HandleGitHubCallback(ctx context.Context, code string) (*OAuthUserInfo, error)
 }
@@ -87,18 +88,25 @@ func NewOAuthService(cfg *config.Config) OAuthService {
 	}
 }
 
-func (s *oauthService) GetGoogleAuthURL(state string) string {
+func accountOptions(pickAccount bool, options ...oauth2.AuthCodeOption) []oauth2.AuthCodeOption {
+	if pickAccount {
+		options = append(options, oauth2.SetAuthURLParam("prompt", "select_account"))
+	}
+	return options
+}
+
+func (s *oauthService) GetGoogleAuthURL(state string, pickAccount bool) string {
 	if s.googleConfig == nil {
 		return ""
 	}
-	return s.googleConfig.AuthCodeURL(state, oauth2.AccessTypeOffline)
+	return s.googleConfig.AuthCodeURL(state, accountOptions(pickAccount, oauth2.AccessTypeOffline)...)
 }
 
-func (s *oauthService) GetGitHubAuthURL(state string) string {
+func (s *oauthService) GetGitHubAuthURL(state string, pickAccount bool) string {
 	if s.githubConfig == nil {
 		return ""
 	}
-	return s.githubConfig.AuthCodeURL(state)
+	return s.githubConfig.AuthCodeURL(state, accountOptions(pickAccount)...)
 }
 
 func (s *oauthService) HandleGoogleCallback(ctx context.Context, code string) (*OAuthUserInfo, error) {
