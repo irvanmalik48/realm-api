@@ -39,6 +39,17 @@ func (m *mockUserRepo) GetSessionState(ctx context.Context, sessionID string) (*
 	return &cp, nil
 }
 
+// SessionStartedAt reads the start back from the expiry, as CreateSession is only given that.
+func (m *mockUserRepo) SessionStartedAt(ctx context.Context, sessionID string, userID uuid.UUID) (time.Time, error) {
+	mockSessions.mu.Lock()
+	defer mockSessions.mu.Unlock()
+	st, ok := mockSessions.byID[sessionID]
+	if !ok || st.UserID != userID || st.Revoked {
+		return time.Time{}, auth.ErrSessionNotFound
+	}
+	return st.ExpiresAt.Add(-7 * 24 * time.Hour), nil
+}
+
 func (m *mockUserRepo) GetUserActive(ctx context.Context, userID uuid.UUID) (bool, error) {
 	u, ok := m.usersByID[userID]
 	if !ok {
