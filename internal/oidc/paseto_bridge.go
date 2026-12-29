@@ -13,11 +13,6 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// ssoSessionPrefix marks session ids that belong to the provider's SSO sessions rather
-// than to user_sessions, so derived tokens (such as upload tokens) issued to an OIDC
-// caller live and die with that SSO session.
-const ssoSessionPrefix = "oidc:"
-
 // pasetoBridge lets every PASETO-protected route also accept this provider's access
 // tokens. PASETO tokens start with "v2."; anything else is checked as an OIDC access
 // token and turned into "auth" claims whose session is the caller's SSO session.
@@ -76,7 +71,7 @@ func (b *pasetoBridge) VerifySession(ctx context.Context, raw string, purposes .
 		claims.AvatarURL = *user.AvatarURL
 	}
 	if info.SessionID != nil {
-		claims.TokenID = ssoSessionPrefix + info.SessionID.String()
+		claims.TokenID = auth.SSOSessionPrefix + info.SessionID.String()
 	}
 	return claims, nil
 }
@@ -88,7 +83,7 @@ type bridgeStore struct {
 }
 
 func (s *bridgeStore) GetSessionState(ctx context.Context, sessionID string) (*model.SessionState, error) {
-	rest, ok := strings.CutPrefix(sessionID, ssoSessionPrefix)
+	rest, ok := strings.CutPrefix(sessionID, auth.SSOSessionPrefix)
 	if !ok {
 		return s.SessionStore.GetSessionState(ctx, sessionID)
 	}
