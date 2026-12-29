@@ -87,7 +87,10 @@ var MethodLimits = map[string][]ratelimit.Policy{
 	"/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo": {},
 }
 
+type refusalKey struct{}
+
 // ClientTap resolves the client and takes ratelimit.Overall before the message is read.
+// RefuseUnaryInterceptor and RefuseStreamInterceptor answer the calls it lets through late.
 func ClientTap(resolver *clientip.Resolver, limiter *ratelimit.Limiter) tap.ServerInHandle {
 	return func(ctx context.Context, info *tap.Info) (context.Context, error) {
 		var addr netip.Addr
@@ -95,10 +98,42 @@ func ClientTap(resolver *clientip.Resolver, limiter *ratelimit.Limiter) tap.Serv
 			addr = clientip.ParsePeer(p.Addr.String())
 		}
 		client := resolver.Resolve(ctx, addr, func(name string) string { return first(info.Header, name) })
-		if _, ok := limiter.Check(client, "", ratelimit.Overall); !ok {
-			return nil, status.Error(codes.ResourceExhausted, "Too many requests. Please slow down.")
+		if wait, ok := limiter.Check(client, "", ratelimit.Overall); !ok {
+			if _, ok := limiter.Check(client, "", ratelimit.Refused); !ok {
+				return nil, status.Error(codes.ResourceExhausted, tooManyRequests)
+			}
+			ctx = context.WithValue(ctx, refusalKey{}, wait)
 		}
 		return clientip.NewContext(ctx, client), nil
+	}
+}
+
+const tooManyRequests = "Too many requests. Please slow down."
+
+func refusal(ctx context.Context) error {
+	if wait, ok := ctx.Value(refusalKey{}).(time.Duration); ok {
+		return TooManyRequests(ctx, tooManyRequests, wait)
+	}
+	return nil
+}
+
+// RefuseUnaryInterceptor ends calls that ClientTap found over the limit. It must run first.
+func RefuseUnaryInterceptor() grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if err := refusal(ctx); err != nil {
+			return nil, err
+		}
+		return handler(ctx, req)
+	}
+}
+
+// RefuseStreamInterceptor does the same for streaming calls.
+func RefuseStreamInterceptor() grpc.StreamServerInterceptor {
+	return func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if err := refusal(ss.Context()); err != nil {
+			return err
+		}
+		return handler(srv, ss)
 	}
 }
 
@@ -119,7 +154,7 @@ func checkLimits(ctx context.Context, limiter *ratelimit.Limiter, method string)
 		account = token.ID.String()
 	}
 	if wait, ok := limiter.Check(client, account, MethodLimits[method]...); !ok {
-		return TooManyRequests(ctx, "Too many requests. Please slow down.", wait)
+		return TooManyRequests(ctx, tooManyRequests, wait)
 	}
 	return nil
 }
