@@ -21,6 +21,8 @@ func (stubSSO) UpstreamLoginRedirect(_ context.Context, id string, _ *model.User
 	return "https://api.example/oidc/login/complete?authRequestID=" + id + "&ticket=one-time", nil
 }
 
+func (stubSSO) WantsFreshSignIn(context.Context, string) bool { return false }
+
 func (stubSSO) PortalLoginURL(id, _, errCode string) string {
 	return "https://accounts.example/login?authRequestID=" + id + "&error=" + errCode
 }
