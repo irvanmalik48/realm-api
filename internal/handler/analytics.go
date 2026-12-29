@@ -45,7 +45,7 @@ func (h *AnalyticsHandler) TrackEvent(c *fiber.Ctx) error {
 		req.Site = c.Get("X-Site")
 	}
 
-	clientIP := c.IP()
+	clientIP := clientAddr(c)
 	if err := h.svc.TrackEvent(c.Context(), &req, clientIP); err != nil {
 		log.Printf("[Analytics] TrackEvent error: %v", err)
 		return ErrorResponse(c, "Failed to record event", http.StatusInternalServerError)
