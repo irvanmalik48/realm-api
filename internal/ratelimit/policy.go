@@ -23,6 +23,10 @@ var (
 	// Overall applies to every request on top of the more specific limits.
 	Overall = Policy{Name: "overall", Rule: Rule{Burst: 1200, Per: time.Minute}}
 
+	// Refused is how many gRPC calls over Overall are still told when to try again. Calls past
+	// that are refused before their message is read, where only the status can be sent.
+	Refused = Policy{Name: "refused", Rule: Rule{Burst: 300, Per: time.Minute}}
+
 	// Public replaces Overall for files and health checks. The blog serves those to all its
 	// visitors from a few addresses of its host, and cannot name the visitor.
 	Public = Policy{Name: "public", Rule: Rule{Burst: 6000, Per: time.Minute}}
