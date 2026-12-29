@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -703,8 +704,15 @@ func TestAuth_OAuthLinkingAndUnlinking(t *testing.T) {
 		t.Errorf("expected username %s, got %s", newUsername, nameUpdatedProfile.Username)
 	}
 
-	// 6. Set local password on the OAuth user
-	err = authSvc.SetPassword(ctx, userID, model.SetPasswordInput{
+	// 6. Set local password on the OAuth user, which takes a recent sign-in
+	first := model.SetPasswordInput{NewPassword: "BrandNewPassword123!"}
+	if err := authSvc.SetPassword(ctx, userID, first); !errors.Is(err, service.ErrReauthRequired) {
+		t.Fatalf("first password without a recent sign-in: %v", err)
+	}
+	if err := repo.CreateSession(ctx, "linking-session", userID, time.Now().Add(7*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	err = authSvc.SetPassword(auth.WithSessionID(ctx, "linking-session"), userID, model.SetPasswordInput{
 		NewPassword: "BrandNewPassword123!",
 	})
 	if err != nil {
@@ -727,7 +735,7 @@ func TestAuth_OAuthLinkingAndUnlinking(t *testing.T) {
 	}
 
 	// 8. Unlink Google account (allowed because user has password and GitHub)
-	err = authSvc.UnlinkOAuthAccount(ctx, userID, "google")
+	err = authSvc.UnlinkOAuthAccount(auth.WithSessionID(ctx, "linking-session"), userID, "google")
 	if err != nil {
 		t.Fatalf("failed to unlink google account: %v", err)
 	}
