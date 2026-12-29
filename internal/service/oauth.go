@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/irvanmalik48/realm-api/internal/config"
 	"golang.org/x/oauth2"
@@ -21,6 +22,8 @@ var (
 	ErrOAuthUserInfoFailed = errors.New("failed to fetch user information from provider")
 	ErrOAuthEmailNotFound  = errors.New("no verified email found in provider account")
 )
+
+const maxOAuthBody = 1 << 20
 
 type OAuthUserInfo struct {
 	Provider      string
@@ -80,7 +83,7 @@ func NewOAuthService(cfg *config.Config) OAuthService {
 		cfg:          cfg,
 		googleConfig: gConfig,
 		githubConfig: ghConfig,
-		httpClient:   &http.Client{},
+		httpClient:   &http.Client{Timeout: 10 * time.Second},
 	}
 }
 
@@ -103,12 +106,14 @@ func (s *oauthService) HandleGoogleCallback(ctx context.Context, code string) (*
 		return nil, errors.New("google oauth not configured")
 	}
 
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, s.httpClient)
 	token, err := s.googleConfig.Exchange(ctx, code)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrOAuthExchangeFailed, err)
 	}
 
 	client := s.googleConfig.Client(ctx, token)
+	client.Timeout = s.httpClient.Timeout // not taken over from the client in ctx
 	resp, err := client.Get("https://www.googleapis.com/oauth2/v3/userinfo")
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrOAuthUserInfoFailed, err)
@@ -127,10 +132,13 @@ func (s *oauthService) HandleGoogleCallback(ctx context.Context, code string) (*
 		EmailVerified bool   `json:"email_verified"`
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(&gUser); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxOAuthBody)).Decode(&gUser); err != nil {
 		return nil, fmt.Errorf("failed to decode google user info: %w", err)
 	}
 
+	if gUser.Sub == "" {
+		return nil, ErrOAuthUserInfoFailed
+	}
 	if gUser.Email == "" {
 		return nil, ErrOAuthEmailNotFound
 	}
@@ -142,7 +150,7 @@ func (s *oauthService) HandleGoogleCallback(ctx context.Context, code string) (*
 	username := strings.Split(gUser.Email, "@")[0]
 	username = strings.ToLower(username)
 	if len(username) < 3 {
-		username = "user_" + gUser.Sub[:6]
+		username = "user_" + gUser.Sub[:min(6, len(gUser.Sub))]
 	}
 
 	fullName := gUser.Name
@@ -166,12 +174,14 @@ func (s *oauthService) HandleGitHubCallback(ctx context.Context, code string) (*
 		return nil, errors.New("github oauth not configured")
 	}
 
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, s.httpClient)
 	token, err := s.githubConfig.Exchange(ctx, code)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrOAuthExchangeFailed, err)
 	}
 
 	client := s.githubConfig.Client(ctx, token)
+	client.Timeout = s.httpClient.Timeout // not taken over from the client in ctx
 	resp, err := client.Get("https://api.github.com/user")
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrOAuthUserInfoFailed, err)
@@ -190,7 +200,7 @@ func (s *oauthService) HandleGitHubCallback(ctx context.Context, code string) (*
 		ID        int64  `json:"id"`
 	}
 
-	if err := json.NewDecoder(resp.Body).Decode(&ghUser); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxOAuthBody)).Decode(&ghUser); err != nil {
 		return nil, fmt.Errorf("failed to decode github user: %w", err)
 	}
 
@@ -209,7 +219,7 @@ func (s *oauthService) HandleGitHubCallback(ctx context.Context, code string) (*
 			Primary  bool   `json:"primary"`
 			Verified bool   `json:"verified"`
 		}
-		bodyBytes, _ := io.ReadAll(io.LimitReader(emailsResp.Body, 1<<20))
+		bodyBytes, _ := io.ReadAll(io.LimitReader(emailsResp.Body, maxOAuthBody))
 		if err := json.Unmarshal(bodyBytes, &emails); err == nil {
 			for _, e := range emails {
 				if e.Verified {
@@ -228,6 +238,10 @@ func (s *oauthService) HandleGitHubCallback(ctx context.Context, code string) (*
 
 	if email == "" || !emailVerified {
 		return nil, ErrOAuthEmailNotFound
+	}
+
+	if ghUser.ID == 0 {
+		return nil, ErrOAuthUserInfoFailed
 	}
 
 	fullName := ghUser.Name
