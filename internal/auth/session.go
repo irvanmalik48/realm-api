@@ -154,6 +154,11 @@ func isNotFound(err error) bool {
 
 type sessionCtxKey struct{}
 
+// SSOSessionPrefix marks session ids that belong to the OpenID Connect provider's SSO
+// sessions rather than to user_sessions, so derived tokens (such as upload tokens) issued
+// to an OIDC caller live and die with that SSO session.
+const SSOSessionPrefix = "oidc:"
+
 // WithSessionID attaches the caller's current session ID to the context.
 func WithSessionID(ctx context.Context, sessionID string) context.Context {
 	if sessionID == "" {
