@@ -577,6 +577,12 @@ paths:
           schema:
             type: string
             format: uuid
+        - name: display
+          in: query
+          description: With `popup`, a login for a single sign-on request ends on the portal's popup page, which hands the result to the sign-in page that opened it.
+          schema:
+            type: string
+            enum: [popup]
         - name: link
           in: query
           description: Link ticket from /v1/auth/oauth/link-ticket, to connect the provider to the signed-in account instead of signing in
@@ -625,6 +631,12 @@ paths:
           schema:
             type: string
             format: uuid
+        - name: display
+          in: query
+          description: With `popup`, a login for a single sign-on request ends on the portal's popup page, which hands the result to the sign-in page that opened it.
+          schema:
+            type: string
+            enum: [popup]
         - name: link
           in: query
           description: Link ticket from /v1/auth/oauth/link-ticket, to connect the provider to the signed-in account instead of signing in
