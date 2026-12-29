@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"strings"
@@ -12,23 +13,44 @@ import (
 
 // AnalyticsService encapsulates business logic for analytics tracking and reporting.
 type AnalyticsService struct {
-	repo *repository.AnalyticsRepository
+	repo  *repository.AnalyticsRepository
+	ipKey []byte
 }
 
 // NewAnalyticsService constructs an AnalyticsService.
-func NewAnalyticsService(repo *repository.AnalyticsRepository) *AnalyticsService {
-	return &AnalyticsService{repo: repo}
+// secret keys the address hashes, which could otherwise be reversed by trying every address.
+func NewAnalyticsService(repo *repository.AnalyticsRepository, secret string) *AnalyticsService {
+	key := sha256.Sum256([]byte("realm analytics address hash\x00" + secret))
+	return &AnalyticsService{repo: repo, ipKey: key[:]}
+}
+
+func (s *AnalyticsService) hashIP(ip string) string {
+	if ip == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, s.ipKey)
+	mac.Write([]byte(ip))
+	return hex.EncodeToString(mac.Sum(nil)[:16]) // 32 hex chars
+}
+
+// clip shortens a value sent by a browser to its column and drops bytes Postgres refuses.
+func clip(value string, limit int) string {
+	value = strings.TrimSpace(strings.ReplaceAll(strings.ToValidUTF8(value, ""), "\x00", ""))
+	if runes := []rune(value); len(runes) > limit {
+		return string(runes[:limit])
+	}
+	return value
 }
 
 // TrackEvent processes an incoming pageview event and persists it.
 func (s *AnalyticsService) TrackEvent(ctx context.Context, req *model.TrackEventRequest, clientIP string) error {
-	path := strings.TrimSpace(req.Path)
+	path := clip(req.Path, 512)
 	if path == "" {
 		path = "/"
 	}
 
 	// Auto-extract post slug if visiting a blog post
-	postSlug := strings.TrimSpace(req.PostSlug)
+	postSlug := clip(req.PostSlug, 255)
 	if postSlug == "" && strings.HasPrefix(path, "/blog/") {
 		trimmed := strings.TrimPrefix(path, "/blog/")
 		parts := strings.Split(trimmed, "?")
@@ -40,31 +62,25 @@ func (s *AnalyticsService) TrackEvent(ctx context.Context, req *model.TrackEvent
 
 	browser, os, deviceType := parseUserAgent(req.UserAgent)
 
-	ipHash := req.IPHash
-	if ipHash == "" && clientIP != "" {
-		h := sha256.Sum256([]byte(clientIP))
-		ipHash = hex.EncodeToString(h[:16]) // 32 hex chars
-	}
-
 	site := normalizeSite(req.Site)
 	countryCode, countryName := resolveCountry(req.CountryCode, req.Country)
 
 	pv := &model.PageView{
-		Site:             site,
-		CountryCode:      countryCode,
-		Country:          countryName,
+		Site:             clip(site, 100),
+		CountryCode:      clip(countryCode, 10),
+		Country:          clip(countryName, 100),
 		Path:             path,
-		Referrer:         strings.TrimSpace(req.Referrer),
-		UserAgent:        strings.TrimSpace(req.UserAgent),
+		Referrer:         clip(req.Referrer, 1024),
+		UserAgent:        clip(req.UserAgent, 1024),
 		Browser:          browser,
 		OS:               os,
 		DeviceType:       deviceType,
-		SessionID:        strings.TrimSpace(req.SessionID),
-		ScreenResolution: strings.TrimSpace(req.ScreenResolution),
-		IPHash:           ipHash,
+		SessionID:        clip(req.SessionID, 100),
+		ScreenResolution: clip(req.ScreenResolution, 50),
+		IPHash:           s.hashIP(clientIP),
 	}
 
-	if postSlug != "" {
+	if postSlug = clip(postSlug, 255); postSlug != "" {
 		pv.PostSlug = &postSlug
 	}
 
