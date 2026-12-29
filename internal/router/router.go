@@ -321,6 +321,7 @@ func New(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *fiber.App {
 	authGroup.Post("/2fa/setup", middleware.RequireUserAuth(pasetoSvc), authHdlr.Setup2FA)
 	authGroup.Post("/2fa/enable", middleware.RequireUserAuth(pasetoSvc), authHdlr.Enable2FA)
 	authGroup.Post("/2fa/disable", middleware.RequireUserAuth(pasetoSvc), authHdlr.Disable2FA)
+	authGroup.Post("/delete-account", middleware.RequireUserAuth(pasetoSvc), authHdlr.DeleteAccount)
 	authGroup.Get("/me", middleware.RequireUserAuth(pasetoSvc), authHdlr.GetMe)
 	authGroup.Patch("/profile", middleware.RequireUserAuth(pasetoSvc), authHdlr.UpdateProfile)
 	authGroup.Post("/avatar", middleware.RequireUserAuth(pasetoSvc), avatarLimiter, authHdlr.UploadAvatar)
