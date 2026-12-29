@@ -367,6 +367,22 @@ Stores an image and sets it as the caller's profile picture. Unlike `POST /v1/st
 
 ---
 
+#### `POST /v1/auth/delete-account`
+Permanently deletes the caller's account: profile, uploaded picture, connected accounts, sessions, roles, reactions, pastes, and comments together with the replies to them. This cannot be undone. Superadmins are refused.
+
+- **Authentication**: Required.
+- **Request Body**: `username` must repeat the account's username. `password` is required when the account has one; otherwise `code` (a 6-digit authenticator code) is required when 2FA is on.
+  ```json
+  {
+    "username": "mara",
+    "password": "OldPassword123!"
+  }
+  ```
+- **Response (`200 OK`)**: `{ "status": "success", "message": "Your account has been deleted" }`
+- **Errors**: `400` wrong username, password or code; `403` superadmin account; `429` too many attempts.
+
+---
+
 #### `POST /v1/auth/password`
 Sets an initial password for OAuth-registered users or changes an existing password. Every other login of the user ends, including single sign-on sessions and their tokens; the calling session stays signed in. Turning 2FA on or off does the same.
 
