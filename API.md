@@ -432,6 +432,7 @@ Query parameters accepted by both start endpoints:
 | Parameter | Description |
 |---|---|
 | `oidc` | Id of a single sign-on request. The callback then finishes that request instead of issuing a PASETO session; accounts with 2FA continue at realm-portal's code step. realm-portal builds these links. |
+| `display` | `popup` when a login with `oidc` runs in a popup. It then ends on `PORTAL_URL/login/popup`, which passes the result to the sign-in page that opened it. |
 | `link` | Ticket from `POST /v1/auth/oauth/link-ticket`, to connect the provider to the signed-in account. The callback then returns to `PORTAL_URL/account` with `linked=<provider>` or `error=<code>`. |
 | `nonce` | Browser-held value that binds the legacy exchange code to the browser that started the flow. |
 
