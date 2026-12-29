@@ -171,12 +171,15 @@ func (h *AuthHandler) Register(c *fiber.Ctx) error {
 
 	resp, err := h.authSvc.Register(c.Context(), input)
 	if err != nil {
+		if done, resp := refused(c, err); done {
+			return resp
+		}
 		if errors.Is(err, repository.ErrUserAlreadyExists) {
 			return ErrorResponse(c, "An account with this email or username already exists.", http.StatusConflict)
 		}
 		if errors.Is(err, service.ErrInvalidEmail) || errors.Is(err, service.ErrInvalidUsername) ||
 			errors.Is(err, service.ErrPasswordTooShort) || errors.Is(err, service.ErrPasswordTooLong) ||
-			errors.Is(err, service.ErrFullNameRequired) {
+			errors.Is(err, service.ErrFullNameRequired) || errors.Is(err, service.ErrInvalidAvatarURL) {
 			return ErrorResponse(c, err.Error(), http.StatusBadRequest)
 		}
 		return internalError(c, "register", err)
@@ -193,6 +196,9 @@ func (h *AuthHandler) Login(c *fiber.Ctx) error {
 
 	resp, err := h.authSvc.Login(c.Context(), input)
 	if err != nil {
+		if done, resp := refused(c, err); done {
+			return resp
+		}
 		if errors.Is(err, service.ErrAccountDeactivated) {
 			return ErrorResponse(c, "Your account has been deactivated. Please contact an administrator.", http.StatusForbidden)
 		}
@@ -289,7 +295,7 @@ func (h *AuthHandler) UpdateProfile(c *fiber.Ctx) error {
 
 	userDTO, err := h.authSvc.UpdateProfile(c.Context(), userID, input)
 	if err != nil {
-		if errors.Is(err, service.ErrFullNameRequired) || errors.Is(err, service.ErrInvalidUsername) {
+		if errors.Is(err, service.ErrFullNameRequired) || errors.Is(err, service.ErrInvalidUsername) || errors.Is(err, service.ErrInvalidAvatarURL) {
 			return ErrorResponse(c, err.Error(), http.StatusBadRequest)
 		}
 		if errors.Is(err, service.ErrUsernameTaken) {
@@ -373,6 +379,14 @@ func (h *AuthHandler) OAuthLinkTicket(c *fiber.Ctx) error {
 	userID, ok := getUserIDFromLocals(c)
 	if !ok || claims == nil {
 		return ErrorResponse(c, "Unauthorized", http.StatusUnauthorized)
+	}
+
+	// A linked account is a new way in, so a stolen session must not be enough to add one
+	if err := h.authSvc.RequireRecentSignIn(sessionContext(c), userID); err != nil {
+		if done, resp := refused(c, err); done {
+			return resp
+		}
+		return internalError(c, "check sign-in age", err)
 	}
 
 	user := &model.User{ID: userID, Email: claims.Email, Username: claims.Username, FullName: claims.FullName, Provider: claims.Provider}
@@ -605,7 +619,7 @@ func (h *AuthHandler) ExchangeOAuthCode(c *fiber.Ctx) error {
 	}
 
 	claims, err := h.pasetoSvc.VerifyToken(input.Code)
-	if err != nil || claims.Purpose != auth.PurposeOAuthExchange {
+	if err != nil || claims.Purpose != auth.PurposeOAuthExchange || claims.TokenID == "" {
 		return ErrorResponse(c, "Invalid or expired sign-in code. Please try again.", http.StatusUnauthorized)
 	}
 	if claims.Nonce == "" || subtle.ConstantTimeCompare([]byte(claims.Nonce), []byte(input.Nonce)) != 1 {
@@ -678,6 +692,9 @@ func (h *AuthHandler) SetPassword(c *fiber.Ctx) error {
 	}
 
 	if err := h.authSvc.SetPassword(sessionContext(c), userID, input); err != nil {
+		if done, resp := refused(c, err); done {
+			return resp
+		}
 		if errors.Is(err, service.ErrPasswordTooShort) || errors.Is(err, service.ErrPasswordTooLong) ||
 			errors.Is(err, service.ErrCurrentPasswordReq) || errors.Is(err, service.ErrCurrentPasswordBad) {
 			return ErrorResponse(c, err.Error(), http.StatusBadRequest)
@@ -702,7 +719,10 @@ func (h *AuthHandler) UnlinkOAuth(c *fiber.Ctx) error {
 		return ErrorResponse(c, "Unsupported OAuth provider. Allowed: google, github", http.StatusBadRequest)
 	}
 
-	if err := h.authSvc.UnlinkOAuthAccount(c.Context(), userID, provider); err != nil {
+	if err := h.authSvc.UnlinkOAuthAccount(sessionContext(c), userID, provider); err != nil {
+		if done, resp := refused(c, err); done {
+			return resp
+		}
 		if errors.Is(err, repository.ErrCannotUnlinkLastAuth) {
 			return ErrorResponse(c, err.Error(), http.StatusBadRequest)
 		}
@@ -717,9 +737,10 @@ func (h *AuthHandler) UnlinkOAuth(c *fiber.Ctx) error {
 
 // twoFactorError maps known 2FA service errors to client-safe responses.
 func twoFactorError(c *fiber.Ctx, op string, err error, fallbackStatus int) error {
+	if done, resp := refused(c, err); done {
+		return resp
+	}
 	switch {
-	case errors.Is(err, service.Err2FATooManyAttempts):
-		return ErrorResponse(c, err.Error(), http.StatusTooManyRequests)
 	case errors.Is(err, service.ErrAccountDeactivated):
 		return ErrorResponse(c, "Your account has been deactivated. Please contact an administrator.", http.StatusForbidden)
 	case errors.Is(err, service.Err2FASessionInvalid),
@@ -760,8 +781,11 @@ func (h *AuthHandler) Setup2FA(c *fiber.Ctx) error {
 		return ErrorResponse(c, "Unauthorized", http.StatusUnauthorized)
 	}
 
-	resp, err := h.authSvc.Setup2FA(c.Context(), userID)
+	resp, err := h.authSvc.Setup2FA(sessionContext(c), userID)
 	if err != nil {
+		if done, resp := refused(c, err); done {
+			return resp
+		}
 		if errors.Is(err, service.Err2FAAlreadyEnabled) {
 			return ErrorResponse(c, err.Error(), http.StatusConflict)
 		}
@@ -809,13 +833,14 @@ func (h *AuthHandler) DeleteAccount(c *fiber.Ctx) error {
 		return ErrorResponse(c, "Invalid request body. Expected JSON.", http.StatusBadRequest)
 	}
 
-	avatarFile, err := h.authSvc.DeleteAccount(c.Context(), userID, input)
+	avatarFile, err := h.authSvc.DeleteAccount(sessionContext(c), userID, input)
+	if done, resp := refused(c, err); done {
+		return resp
+	}
 	switch {
 	case err == nil:
 	case errors.Is(err, service.ErrDeleteUsername), errors.Is(err, service.ErrDeleteDenied):
 		return ErrorResponse(c, err.Error(), http.StatusBadRequest)
-	case errors.Is(err, service.Err2FATooManyAttempts):
-		return ErrorResponse(c, err.Error(), http.StatusTooManyRequests)
 	case errors.Is(err, repository.ErrSuperadminAccount):
 		return ErrorResponse(c, "Superadmin accounts cannot be deleted. Have another superadmin remove that role first.", http.StatusForbidden)
 	default:
