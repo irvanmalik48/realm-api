@@ -9,10 +9,12 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
-	"strings"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/irvanmalik48/realm-api/internal/clientip"
+	"github.com/irvanmalik48/realm-api/internal/ratelimit"
 	"github.com/irvanmalik48/realm-api/internal/service"
 	"github.com/jackc/pgx/v5"
 	"github.com/zitadel/oidc/v3/pkg/oidc"
@@ -36,10 +38,9 @@ import (
 // and a request finished in one browser cannot be redeemed in another.
 
 const (
-	ssoSessionTTL       = 30 * 24 * time.Hour
-	loginAttemptsPerMin = 10
-	bindCookiePrefix    = "realm_oidc_ar_"
-	ssoCookieName       = "realm_sso"
+	ssoSessionTTL    = 30 * 24 * time.Hour
+	bindCookiePrefix = "realm_oidc_ar_"
+	ssoCookieName    = "realm_sso"
 
 	amrPassword = "pwd"
 	amrOTP      = "otp"
@@ -49,6 +50,7 @@ const (
 var (
 	errLoginRequiresMFA = errors.New("this app requires two-factor authentication; turn it on in your account settings first")
 	errRequestUnusable  = errors.New("sign-in request expired or already used; start again from the app")
+	errPortalBusy       = errors.New("too many requests; please try again in a moment")
 )
 
 func (s *Server) cookieName(name string) string {
@@ -259,18 +261,31 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 // requirePortal authenticates the caller as the portal's own OIDC client, so only the
-// portal's server can drive logins through this API.
-func (s *Server) requirePortal(w http.ResponseWriter, r *http.Request) bool {
+// portal's server can drive logins through this API. The returned request carries the
+// visitor the portal named, and the given limits have been taken for that visitor.
+func (s *Server) requirePortal(w http.ResponseWriter, r *http.Request, policies ...ratelimit.Policy) (*http.Request, bool) {
 	id, secret, ok := r.BasicAuth()
 	if !ok || id != s.portalClientID || s.storage.AuthorizeClientIDSecret(r.Context(), id, secret) != nil {
 		writeJSON(w, http.StatusUnauthorized, loginResult{Status: "error", Error: "portal client authentication required"})
-		return false
+		return r, false
 	}
-	return true
+	client, _ := clientip.FromContext(r.Context())
+	client = client.Vouch(id, r.Header.Get(clientip.HeaderVisitor))
+	if wait, ok := s.limiter.Check(client, "", policies...); !ok {
+		writeLimited(w, errPortalBusy, wait)
+		return r, false
+	}
+	return r.WithContext(clientip.NewContext(r.Context(), client)), true
+}
+
+func writeLimited(w http.ResponseWriter, reason error, wait time.Duration) {
+	w.Header().Set("Retry-After", strconv.Itoa(ratelimit.RetryAfter(wait)))
+	writeJSON(w, http.StatusTooManyRequests, loginResult{Status: "error", Error: reason.Error()})
 }
 
 func (s *Server) handleRequestInfo(w http.ResponseWriter, r *http.Request) {
-	if !s.requirePortal(w, r) {
+	r, ok := s.requirePortal(w, r, ratelimit.Browser)
+	if !ok {
 		return
 	}
 	req, err := s.storage.authRequestByID(r.Context(), r.PathValue("id"))
@@ -303,13 +318,18 @@ type secondFactorLogin struct {
 	Code          string `json:"code"`
 }
 
-func (s *Server) allow(key string) bool {
-	allowed, _, _ := s.limiter.Allow(key, loginAttemptsPerMin)
-	return allowed
+// attempt takes one try within a sign-in request, or answers 429 when none is left.
+func (s *Server) attempt(w http.ResponseWriter, reason error, key string) bool {
+	wait, ok := s.limiter.Take(key, ratelimit.LoginRequest)
+	if !ok {
+		writeLimited(w, reason, wait)
+	}
+	return ok
 }
 
 func (s *Server) handlePasswordLogin(w http.ResponseWriter, r *http.Request) {
-	if !s.requirePortal(w, r) {
+	r, ok := s.requirePortal(w, r, ratelimit.Auth)
+	if !ok {
 		return
 	}
 	var in passwordLogin
@@ -323,13 +343,17 @@ func (s *Server) handlePasswordLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, loginResult{Status: "error", Error: errRequestUnusable.Error()})
 		return
 	}
-	if !s.allow("oidc-login-req:"+req.ID.String()) || !s.allow("oidc-login-id:"+strings.ToLower(strings.TrimSpace(in.Identifier))) {
-		writeJSON(w, http.StatusTooManyRequests, loginResult{Status: "error", Error: "too many attempts; wait a minute and try again"})
+	if !s.attempt(w, service.ErrTooManyAttempts, "oidc-login-req|"+req.ID.String()) {
 		return
 	}
 
 	user, err := s.auth.AuthenticatePassword(ctx, in.Identifier, in.Password)
 	if err != nil {
+		var exceeded *ratelimit.Exceeded
+		if errors.As(err, &exceeded) {
+			writeLimited(w, exceeded.Reason, exceeded.Wait)
+			return
+		}
 		status, msg := http.StatusUnauthorized, service.ErrInvalidCredentials.Error()
 		if errors.Is(err, service.ErrAccountDeactivated) {
 			status, msg = http.StatusForbidden, err.Error()
@@ -365,7 +389,8 @@ func (s *Server) handlePasswordLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSecondFactor(w http.ResponseWriter, r *http.Request) {
-	if !s.requirePortal(w, r) {
+	r, ok := s.requirePortal(w, r, ratelimit.Auth)
+	if !ok {
 		return
 	}
 	var in secondFactorLogin
@@ -383,16 +408,18 @@ func (s *Server) handleSecondFactor(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, loginResult{Status: "error", Error: errRequestUnusable.Error()})
 		return
 	}
-	if !s.allow("oidc-2fa-req:" + req.ID.String()) {
-		writeJSON(w, http.StatusTooManyRequests, loginResult{Status: "error", Error: service.Err2FATooManyAttempts.Error()})
+	if !s.attempt(w, service.Err2FATooManyAttempts, "oidc-2fa-req|"+req.ID.String()) {
 		return
 	}
 	user, err := s.auth.VerifySecondFactor(ctx, *req.PendingUserID, in.Code)
 	if err != nil {
+		var exceeded *ratelimit.Exceeded
+		if errors.As(err, &exceeded) {
+			writeLimited(w, exceeded.Reason, exceeded.Wait)
+			return
+		}
 		status := http.StatusUnauthorized
 		switch {
-		case errors.Is(err, service.Err2FATooManyAttempts):
-			status = http.StatusTooManyRequests
 		case errors.Is(err, service.ErrAccountDeactivated):
 			status = http.StatusForbidden
 		case !errors.Is(err, service.Err2FAInvalidCode) && !errors.Is(err, service.Err2FANotActive):
