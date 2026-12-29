@@ -209,6 +209,7 @@ func NewServer(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *grpc.S
 		grpc.ConnectionTimeout(connectionTimeout),
 		grpc.KeepaliveParams(keepalive.ServerParameters{MaxConnectionIdle: idleConnectionTimeout}),
 		grpc.ChainUnaryInterceptor(
+			interceptors.RefuseUnaryInterceptor(),
 			interceptors.ErrorUnaryInterceptor(),
 			interceptors.AuthUnaryInterceptor(pasetoSvc, tokenSvc, tokenLimiter, oidcVerifier),
 			interceptors.PolicyUnaryInterceptor(interceptors.MethodPolicies),
@@ -216,6 +217,7 @@ func NewServer(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *grpc.S
 			interceptors.TimeoutUnaryInterceptor(unaryTimeout),
 		),
 		grpc.ChainStreamInterceptor(
+			interceptors.RefuseStreamInterceptor(),
 			interceptors.ErrorStreamInterceptor(),
 			interceptors.AuthStreamInterceptor(pasetoSvc, tokenSvc, tokenLimiter, oidcVerifier),
 			interceptors.PolicyStreamInterceptor(interceptors.MethodPolicies),
