@@ -12,12 +12,14 @@ import (
 	"time"
 
 	"github.com/irvanmalik48/realm-api/internal/auth"
+	"github.com/irvanmalik48/realm-api/internal/clientip"
 	"github.com/irvanmalik48/realm-api/internal/config"
 	"github.com/irvanmalik48/realm-api/internal/database"
 	internalGRPC "github.com/irvanmalik48/realm-api/internal/grpc"
 	"github.com/irvanmalik48/realm-api/internal/handler"
 	"github.com/irvanmalik48/realm-api/internal/oidc"
 	"github.com/irvanmalik48/realm-api/internal/queue"
+	"github.com/irvanmalik48/realm-api/internal/ratelimit"
 	"github.com/irvanmalik48/realm-api/internal/repository"
 	"github.com/irvanmalik48/realm-api/internal/router"
 	"github.com/irvanmalik48/realm-api/internal/security"
@@ -111,6 +113,24 @@ func run() error {
 	tokenCache := auth.NewTokenCache(5 * time.Minute)
 	tokenLimiter := auth.NewTokenRateLimiter()
 
+	// One limiter and one record of sign-in attempts for REST, gRPC and single sign-on
+	proxies := clientip.PrivateNetworks
+	if cfg.TrustedProxies != "" {
+		if proxies, err = clientip.ParseNetworks(cfg.TrustedProxies); err != nil {
+			return fmt.Errorf("invalid TRUSTED_PROXIES: %w", err)
+		}
+	}
+	var apps clientip.Apps
+	if db != nil && db.Pool != nil {
+		apps = oidc.NewApps(db)
+	}
+	clients := clientip.NewResolver(proxies, apps)
+	limiter := ratelimit.New()
+	limiter.SetShared(ratelimit.PasteCreate, cfg.PasteSharedPerMinute)
+	limiter.SetShared(ratelimit.PasteTotal, cfg.PasteSharedPerHour)
+	limiter.SetShared(ratelimit.PasteBytes, cfg.PasteSharedMBPerHour<<20)
+	loginGuard := service.NewLoginGuard(limiter)
+
 	// One PASETO service (and session cache) shared by REST and gRPC, so a logout on one
 	// transport is immediately honoured by the other
 	pasetoSvc, err := auth.NewPasetoService(cfg.PASETOSymmetricKey)
@@ -168,8 +188,8 @@ func run() error {
 			PortalURL:         cfg.PortalURL,
 			PortalClientID:    cfg.PortalClientID,
 			UpstreamProviders: providers,
-			Limiter:           tokenLimiter,
-		}, db, userRepo, service.NewAuthService(userRepo, pasetoSvc))
+			Limiter:           limiter,
+		}, db, userRepo, service.NewAuthService(userRepo, pasetoSvc, loginGuard))
 		oidcCancel()
 		if err != nil {
 			return fmt.Errorf("failed to initialize OIDC provider: %w", err)
@@ -187,6 +207,9 @@ func run() error {
 		Queue:         jobQueue,
 		Paseto:        pasetoSvc,
 		OIDC:          oidcServer,
+		Limiter:       limiter,
+		Clients:       clients,
+		LoginGuard:    loginGuard,
 	})
 	grpcAddr := ":" + cfg.GRPCPort
 
@@ -214,6 +237,9 @@ func run() error {
 		Queue:         jobQueue,
 		Paseto:        pasetoSvc,
 		OIDC:          oidcServer,
+		Limiter:       limiter,
+		Clients:       clients,
+		LoginGuard:    loginGuard,
 	})
 	httpAddr := ":" + cfg.Port
 
@@ -251,6 +277,7 @@ func run() error {
 		}
 		tokenCache.Close()
 		tokenLimiter.Close()
+		limiter.Close()
 		// Flush and stop the DB log worker before the pool it writes to is closed.
 		telemetry.CloseDBLogSink(3 * time.Second)
 		if db != nil {
