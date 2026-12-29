@@ -110,6 +110,9 @@ func (h *PasteHandler) CreatePaste(c *fiber.Ctx) error {
 
 	paste, err := h.svc.CreatePaste(c.Context(), &req, userID)
 	if err != nil {
+		if done, resp := refused(c, err); done {
+			return resp
+		}
 		if service.IsPasteInputError(err) {
 			return ErrorResponse(c, err.Error(), http.StatusBadRequest)
 		}
@@ -158,6 +161,9 @@ func (h *PasteHandler) GetPaste(c *fiber.Ctx) error {
 	}
 	paste, err := read(c.Context(), slug, password)
 	if err != nil {
+		if done, resp := refused(c, err); done {
+			return resp
+		}
 		if errors.Is(err, repository.ErrPasteNotFound) {
 			return ErrorResponse(c, "Paste not found", http.StatusNotFound)
 		}
@@ -199,6 +205,9 @@ func (h *PasteHandler) GetRawPaste(c *fiber.Ctx) error {
 		content, err = h.svc.GetRawContent(c.Context(), slug, password)
 	}
 	if err != nil {
+		if done, resp := refused(c, err); done {
+			return resp
+		}
 		if errors.Is(err, repository.ErrPasteNotFound) {
 			return c.Status(http.StatusNotFound).SendString("Paste not found")
 		}
