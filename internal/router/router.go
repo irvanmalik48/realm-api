@@ -47,6 +47,9 @@ func New(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *fiber.App {
 		AppName:               "Realm API",
 		DisableStartupMessage: cfg.Environment == "production",
 		BodyLimit:             bodyLimit,
+		// The default of 4 KB is too small once the apps share a host, as on localhost: their
+		// session cookies are then sent here too
+		ReadBufferSize: 16 * 1024,
 		ErrorHandler: func(c *fiber.Ctx, err error) error {
 			code := fiber.StatusInternalServerError
 			var e *fiber.Error
