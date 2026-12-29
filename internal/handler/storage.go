@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime"
 	"net/http"
 	"path/filepath"
@@ -30,6 +31,12 @@ func NewStorageHandler(cfg *config.Config, svc service.StorageService) *StorageH
 		cfg:     cfg,
 		service: svc,
 	}
+}
+
+// storageError logs the cause, which can name paths and hosts, and answers without it.
+func storageError(c *fiber.Ctx, op string, err error) error {
+	log.Printf("[Storage] %s: %v", op, err)
+	return ErrorResponse(c, "Failed to "+op, http.StatusInternalServerError)
 }
 
 func (h *StorageHandler) Upload(c *fiber.Ctx) error {
@@ -96,7 +103,7 @@ func (h *StorageHandler) Upload(c *fiber.Ctx) error {
 		if errors.Is(err, service.ErrFileTooLarge) {
 			return ErrorResponse(c, err.Error(), http.StatusRequestEntityTooLarge)
 		}
-		return ErrorResponse(c, fmt.Sprintf("Failed to process file: %v", err), http.StatusInternalServerError)
+		return storageError(c, "process file", err)
 	}
 
 	return c.Status(http.StatusCreated).JSON(model.FileUploadResponse{
@@ -130,7 +137,7 @@ func (h *StorageHandler) GetFile(c *fiber.Ctx) error {
 		case errors.Is(err, repository.ErrRecordNotFound) || errors.Is(err, storage.ErrFileNotFound):
 			return ErrorResponse(c, "File not found", http.StatusNotFound)
 		case !errors.Is(err, service.ErrUnsupportedFormat):
-			return ErrorResponse(c, fmt.Sprintf("Failed to convert image: %v", err), http.StatusInternalServerError)
+			return storageError(c, "convert image", err)
 		}
 	}
 
@@ -140,11 +147,18 @@ func (h *StorageHandler) GetFile(c *fiber.Ctx) error {
 			if errors.Is(err, repository.ErrRecordNotFound) || errors.Is(err, storage.ErrFileNotFound) {
 				return ErrorResponse(c, "File not found", http.StatusNotFound)
 			}
-			return ErrorResponse(c, fmt.Sprintf("Failed to retrieve file: %v", err), http.StatusInternalServerError)
+			return storageError(c, "retrieve file", err)
 		}
 		record = rec
 		stream = readCloser
 		requestWebP = false
+	}
+
+	if !record.IsPublic {
+		if stream != nil {
+			_ = stream.Close()
+		}
+		return ErrorResponse(c, "File not found", http.StatusNotFound)
 	}
 
 	// Caching & ETag
@@ -177,7 +191,11 @@ func (h *StorageHandler) GetFile(c *fiber.Ctx) error {
 	if isDownload {
 		dispositionType = "attachment"
 	}
-	c.Set("Content-Disposition", fmt.Sprintf(`%s; filename="%s"`, dispositionType, record.Filename))
+	disposition := mime.FormatMediaType(dispositionType, map[string]string{"filename": record.Filename})
+	if disposition == "" {
+		disposition = dispositionType
+	}
+	c.Set("Content-Disposition", disposition)
 
 	// Image metadata headers
 	if record.Blurhash != nil && *record.Blurhash != "" {
@@ -205,7 +223,7 @@ func (h *StorageHandler) GetFileInfo(c *fiber.Ctx) error {
 		if errors.Is(err, repository.ErrRecordNotFound) {
 			return ErrorResponse(c, "File not found", http.StatusNotFound)
 		}
-		return ErrorResponse(c, fmt.Sprintf("Failed to get file info: %v", err), http.StatusInternalServerError)
+		return storageError(c, "get file info", err)
 	}
 
 	return c.Status(http.StatusOK).JSON(model.FileInfoResponse{
@@ -225,7 +243,7 @@ func (h *StorageHandler) DeleteFile(c *fiber.Ctx) error {
 		if errors.Is(err, repository.ErrRecordNotFound) || errors.Is(err, storage.ErrFileNotFound) {
 			return ErrorResponse(c, "File not found", http.StatusNotFound)
 		}
-		return ErrorResponse(c, fmt.Sprintf("Failed to delete file: %v", err), http.StatusInternalServerError)
+		return storageError(c, "delete file", err)
 	}
 
 	return c.Status(http.StatusOK).JSON(fiber.Map{
@@ -262,7 +280,12 @@ func (h *StorageHandler) GetImageMetadata(c *fiber.Ctx) error {
 		if errors.Is(err, storage.ErrImageTooLarge) {
 			return ErrorResponse(c, err.Error(), http.StatusRequestEntityTooLarge)
 		}
-		return ErrorResponse(c, fmt.Sprintf("Failed to process image: %v", err), http.StatusUnprocessableEntity)
+		if errors.Is(err, storage.ErrFetchBusy) {
+			c.Set(fiber.HeaderRetryAfter, "10")
+			return ErrorResponse(c, err.Error(), http.StatusServiceUnavailable)
+		}
+		log.Printf("[Storage] image metadata: %v", err)
+		return ErrorResponse(c, "The image could not be fetched or read", http.StatusUnprocessableEntity)
 	}
 
 	return c.Status(http.StatusOK).JSON(fiber.Map{
