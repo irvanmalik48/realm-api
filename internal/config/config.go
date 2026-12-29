@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/hex"
 	"fmt"
+	"log"
 	"os"
 	"strconv"
 	"strings"
@@ -50,6 +51,13 @@ type Config struct {
 	SMTPPort               int
 	CacheRevalidateSeconds int
 	S3UsePathStyle         bool
+
+	TrustedProxies string // CIDR list; empty means loopback and private networks
+
+	// Paste limits for addresses without a verified visitor; 0 keeps the built-in number
+	PasteSharedPerMinute int
+	PasteSharedPerHour   int
+	PasteSharedMBPerHour int
 }
 
 func Load() *Config {
@@ -182,7 +190,27 @@ func Load() *Config {
 		SMTPPort:             smtpPort,
 		SMTPUser:             getEnv("SMTP_USER", ""),
 		SMTPPass:             getEnv("SMTP_PASS", ""),
+
+		TrustedProxies: getEnv("TRUSTED_PROXIES", ""),
+
+		PasteSharedPerMinute: getPositiveInt("PASTE_SHARED_PER_MINUTE", 100_000),
+		PasteSharedPerHour:   getPositiveInt("PASTE_SHARED_PER_HOUR", 1_000_000),
+		PasteSharedMBPerHour: getPositiveInt("PASTE_SHARED_MB_PER_HOUR", 2_000),
 	}
+}
+
+// getPositiveInt returns 0, which means "use the default", for anything out of range.
+func getPositiveInt(key string, limit int) int {
+	raw := getEnv(key, "")
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 || n > limit {
+		log.Printf("[Config] %s must be a number from 1 to %d; using the default", key, limit)
+		return 0
+	}
+	return n
 }
 
 func getEnv(key, fallback string) string {
