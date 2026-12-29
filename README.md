@@ -129,6 +129,7 @@ The HTTP service will listen on `http://localhost:8080` and the gRPC service on 
 - `GET /v1/auth/me`: Get profile details for the authenticated user.
 - `PATCH /v1/auth/profile`: Update user profile (name, avatar, username).
 - `POST /v1/auth/avatar`: Upload a profile picture.
+- `POST /v1/auth/delete-account`: Permanently delete the caller's account.
 - `GET /v1/auth/google`: Initiate Google OAuth flow.
 - `GET /v1/auth/github`: Initiate GitHub OAuth flow.
 - `POST /v1/auth/2fa/setup`: Generate a new TOTP 2FA secret and QR code.
