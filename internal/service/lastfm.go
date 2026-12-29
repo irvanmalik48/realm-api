@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"sync"
 	"time"
@@ -20,7 +21,12 @@ var (
 	ErrMissingAPIKey = errors.New("missing LASTFM_API_KEY")
 	ErrNotFound      = errors.New("resource not found")
 	ErrUpstreamError = errors.New("failed to fetch LastFM data")
+
+	ErrInvalidLastFMUser = errors.New("invalid LastFM username")
 )
+
+// lastFMUsername allows a little more than Last.fm does today (2 to 15 characters).
+var lastFMUsername = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 type UpstreamError struct {
 	Message    string
@@ -44,6 +50,7 @@ const (
 	lastFMStaleRetention = 1 * time.Hour
 	// lastFMMaxErrorBody bounds how much of an upstream error body is read.
 	lastFMMaxErrorBody = 4 * 1024
+	lastFMMaxBody      = 4 << 20
 )
 
 type lastFMCacheItem struct {
@@ -118,6 +125,9 @@ func (s *lastFMService) GetRecentTracks(ctx context.Context, username string, li
 	if s.apiKey == "" {
 		return nil, ErrMissingAPIKey
 	}
+	if !lastFMUsername.MatchString(username) {
+		return nil, ErrInvalidLastFMUser
+	}
 
 	cacheKey := fmt.Sprintf("tracks:%s:%d", username, limit)
 	s.cacheMu.RLock()
@@ -163,7 +173,7 @@ func (s *lastFMService) GetRecentTracks(ctx context.Context, username string, li
 		}
 
 		var result model.LastFMTrackResponseBody
-		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		if err := json.NewDecoder(io.LimitReader(resp.Body, lastFMMaxBody)).Decode(&result); err != nil {
 			return nil, err
 		}
 		return &result, nil
@@ -190,6 +200,9 @@ func (s *lastFMService) GetRecentTracks(ctx context.Context, username string, li
 func (s *lastFMService) GetUserInfo(ctx context.Context, username string) (*model.LastFMUserResponseBody, error) {
 	if s.apiKey == "" {
 		return nil, ErrMissingAPIKey
+	}
+	if !lastFMUsername.MatchString(username) {
+		return nil, ErrInvalidLastFMUser
 	}
 
 	cacheKey := "user:" + username
@@ -235,7 +248,7 @@ func (s *lastFMService) GetUserInfo(ctx context.Context, username string) (*mode
 		}
 
 		var result model.LastFMUserResponseBody
-		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		if err := json.NewDecoder(io.LimitReader(resp.Body, lastFMMaxBody)).Decode(&result); err != nil {
 			return nil, err
 		}
 		return &result, nil
