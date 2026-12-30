@@ -91,8 +91,13 @@ func (r *Resolver) Resolve(ctx context.Context, peer netip.Addr, get func(string
 	if r == nil || r.apps == nil {
 		return client
 	}
-	id, secret, ok := basicAuth(get(HeaderApp))
-	if !ok || !r.apps.VerifyApp(ctx, id, secret) {
+	header := get(HeaderApp)
+	if header == "" {
+		return client
+	}
+	// Incomplete credentials are passed on as well, so that the refusal is reported
+	id, secret, ok := basicAuth(header)
+	if !r.apps.VerifyApp(ctx, id, secret) || !ok {
 		return client
 	}
 	return client.Vouch(id, get(HeaderVisitor))

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/irvanmalik48/realm-api/internal/config"
+	"github.com/irvanmalik48/realm-api/internal/security"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/github"
 	"golang.org/x/oauth2/google"
@@ -109,6 +110,20 @@ func (s *oauthService) GetGitHubAuthURL(state string, pickAccount bool) string {
 	return s.githubConfig.AuthCodeURL(state, accountOptions(pickAccount)...)
 }
 
+// oauthCause makes a provider error safe to log. The original can hold the provider's whole
+// answer, which may repeat the code or client secret, or an address with a token in it.
+func oauthCause(err error) error {
+	var answer *oauth2.RetrieveError
+	if !errors.As(err, &answer) {
+		return security.WithoutURL(err)
+	}
+	status := 0
+	if answer.Response != nil {
+		status = answer.Response.StatusCode
+	}
+	return fmt.Errorf("provider answered with status %d and error %q", status, answer.ErrorCode)
+}
+
 func (s *oauthService) HandleGoogleCallback(ctx context.Context, code string) (*OAuthUserInfo, error) {
 	if s.googleConfig == nil {
 		return nil, errors.New("google oauth not configured")
@@ -117,14 +132,14 @@ func (s *oauthService) HandleGoogleCallback(ctx context.Context, code string) (*
 	ctx = context.WithValue(ctx, oauth2.HTTPClient, s.httpClient)
 	token, err := s.googleConfig.Exchange(ctx, code)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrOAuthExchangeFailed, err)
+		return nil, fmt.Errorf("%w: %v", ErrOAuthExchangeFailed, oauthCause(err))
 	}
 
 	client := s.googleConfig.Client(ctx, token)
 	client.Timeout = s.httpClient.Timeout // not taken over from the client in ctx
 	resp, err := client.Get("https://www.googleapis.com/oauth2/v3/userinfo")
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrOAuthUserInfoFailed, err)
+		return nil, fmt.Errorf("%w: %v", ErrOAuthUserInfoFailed, oauthCause(err))
 	}
 	defer resp.Body.Close()
 
@@ -185,14 +200,14 @@ func (s *oauthService) HandleGitHubCallback(ctx context.Context, code string) (*
 	ctx = context.WithValue(ctx, oauth2.HTTPClient, s.httpClient)
 	token, err := s.githubConfig.Exchange(ctx, code)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrOAuthExchangeFailed, err)
+		return nil, fmt.Errorf("%w: %v", ErrOAuthExchangeFailed, oauthCause(err))
 	}
 
 	client := s.githubConfig.Client(ctx, token)
 	client.Timeout = s.httpClient.Timeout // not taken over from the client in ctx
 	resp, err := client.Get("https://api.github.com/user")
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrOAuthUserInfoFailed, err)
+		return nil, fmt.Errorf("%w: %v", ErrOAuthUserInfoFailed, oauthCause(err))
 	}
 	defer resp.Body.Close()
 

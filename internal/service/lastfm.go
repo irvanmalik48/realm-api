@@ -10,10 +10,12 @@ import (
 	"net/url"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/irvanmalik48/realm-api/internal/model"
+	"github.com/irvanmalik48/realm-api/internal/security"
 	"github.com/sony/gobreaker"
 )
 
@@ -121,6 +123,16 @@ func NewLastFMService(apiKey, apiSecret string) LastFMService {
 	}
 }
 
+// withoutKey removes the request address, which holds the API key, from an HTTP client
+// error. A redirect can repeat the address in the cause, so that is checked too.
+func (s *lastFMService) withoutKey(err error) error {
+	err = security.WithoutURL(err)
+	if msg := err.Error(); strings.Contains(msg, s.apiKey) {
+		return errors.New(strings.ReplaceAll(msg, s.apiKey, "[key]"))
+	}
+	return err
+}
+
 func (s *lastFMService) GetRecentTracks(ctx context.Context, username string, limit int) (*model.LastFMTrackResponseBody, error) {
 	if s.apiKey == "" {
 		return nil, ErrMissingAPIKey
@@ -160,7 +172,7 @@ func (s *lastFMService) GetRecentTracks(ctx context.Context, username string, li
 
 		resp, err := s.httpClient.Do(req)
 		if err != nil {
-			return nil, err
+			return nil, s.withoutKey(err)
 		}
 		defer resp.Body.Close()
 
@@ -168,7 +180,7 @@ func (s *lastFMService) GetRecentTracks(ctx context.Context, username string, li
 			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, lastFMMaxErrorBody))
 			return nil, &UpstreamError{
 				StatusCode: resp.StatusCode,
-				Message:    string(bodyBytes),
+				Message:    strings.ReplaceAll(string(bodyBytes), s.apiKey, "[key]"),
 			}
 		}
 
@@ -235,7 +247,7 @@ func (s *lastFMService) GetUserInfo(ctx context.Context, username string) (*mode
 
 		resp, err := s.httpClient.Do(req)
 		if err != nil {
-			return nil, err
+			return nil, s.withoutKey(err)
 		}
 		defer resp.Body.Close()
 
@@ -243,7 +255,7 @@ func (s *lastFMService) GetUserInfo(ctx context.Context, username string) (*mode
 			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, lastFMMaxErrorBody))
 			return nil, &UpstreamError{
 				StatusCode: resp.StatusCode,
-				Message:    string(bodyBytes),
+				Message:    strings.ReplaceAll(string(bodyBytes), s.apiKey, "[key]"),
 			}
 		}
 

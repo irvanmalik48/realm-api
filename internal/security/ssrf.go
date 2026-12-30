@@ -162,3 +162,15 @@ func ValidateTelegramBotToken(token string) bool {
 	parts := strings.Split(token, ":")
 	return len(parts) == 2 && len(parts[0]) > 0 && len(parts[1]) > 10
 }
+
+// WithoutURL drops the address from an HTTP client error, for use where the address
+// holds a key or token.
+func WithoutURL(err error) error {
+	for {
+		var urlErr *url.Error
+		if !errors.As(err, &urlErr) || urlErr.Err == nil {
+			return err
+		}
+		err = urlErr.Err
+	}
+}
