@@ -185,7 +185,7 @@ func FetchAndProcessImage(ctx context.Context, targetURL string) (*ImageMetadata
 
 	resp, err := imageFetchClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrFetchImageFailed, err)
+		return nil, fmt.Errorf("%w: %v", ErrFetchImageFailed, security.WithoutURL(err))
 	}
 	defer resp.Body.Close()
 
