@@ -91,15 +91,6 @@ func (s *contactService) SendMessage(ctx context.Context, req *model.ContactRequ
 	return submission, nil
 }
 
-// withoutURL drops the address from an HTTP client error; for these services it is a secret.
-func withoutURL(err error) error {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
-		return urlErr.Err
-	}
-	return err
-}
-
 func (s *contactService) sendDiscordNotification(ctx context.Context, req *model.ContactRequest) error {
 	payload := map[string]interface{}{
 		"embeds": []map[string]interface{}{
@@ -129,7 +120,7 @@ func (s *contactService) sendDiscordNotification(ctx context.Context, req *model
 
 	resp, err := s.httpClient.Do(httpReq)
 	if err != nil {
-		return withoutURL(err)
+		return security.WithoutURL(err)
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
@@ -165,7 +156,7 @@ func (s *contactService) sendTelegramNotification(ctx context.Context, req *mode
 
 	resp, err := s.httpClient.Do(httpReq)
 	if err != nil {
-		return withoutURL(err)
+		return security.WithoutURL(err)
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
