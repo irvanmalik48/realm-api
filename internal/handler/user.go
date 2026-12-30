@@ -72,15 +72,20 @@ func callerIsSuperadmin(c *fiber.Ctx) bool {
 
 // guardAdminTarget prevents non-superadmins from taking over or disabling administrator accounts
 // (for example by changing a superadmin's email to one they control and signing in via OAuth).
-func (h *UserHandler) guardAdminTarget(c *fiber.Ctx, targetID uuid.UUID) error {
+// When it reports false the response is already written and the caller must stop.
+func (h *UserHandler) guardAdminTarget(c *fiber.Ctx, targetID uuid.UUID) (bool, error) {
 	if h.adminRepo == nil || callerIsSuperadmin(c) {
-		return nil
+		return true, nil
 	}
-	target, err := h.adminRepo.GetByUserID(c.Context(), targetID)
-	if err == nil && target != nil {
-		return ErrorResponse(c, "Only a superadmin can modify or delete administrator accounts", http.StatusForbidden)
+	privileged, err := h.adminRepo.HoldsPrivileges(c.Context(), targetID)
+	if err != nil {
+		log.Printf("[Users] privilege lookup for %s: %v\n", targetID, err)
+		return false, ErrorResponse(c, "Permissions are temporarily unavailable", http.StatusServiceUnavailable)
 	}
-	return nil
+	if privileged {
+		return false, ErrorResponse(c, "Only a superadmin can modify or delete administrator accounts", http.StatusForbidden)
+	}
+	return true, nil
 }
 
 type ListUsersResponse struct {
@@ -123,7 +128,7 @@ func (h *UserHandler) DeleteUser(c *fiber.Ctx) error {
 		return ErrorResponse(c, "Invalid user ID", http.StatusBadRequest)
 	}
 
-	if err := h.guardAdminTarget(c, id); err != nil {
+	if ok, err := h.guardAdminTarget(c, id); !ok {
 		return err
 	}
 
@@ -160,7 +165,7 @@ func (h *UserHandler) UpdateUser(c *fiber.Ctx) error {
 		return ErrorResponse(c, "Invalid request body", http.StatusBadRequest)
 	}
 
-	if err := h.guardAdminTarget(c, id); err != nil {
+	if ok, err := h.guardAdminTarget(c, id); !ok {
 		return err
 	}
 
