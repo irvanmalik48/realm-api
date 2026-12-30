@@ -177,6 +177,11 @@ func TestRefusedAppCredentialsAreLogged(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(db.Close)
+	t.Cleanup(func() {
+		if _, err := db.Pool.Exec(ctx, `DELETE FROM oidc_clients WHERE id LIKE $1`, "log-%"); err != nil {
+			t.Error(err)
+		}
+	})
 	secrets := map[string]string{}
 	for _, app := range []struct {
 		id         string
