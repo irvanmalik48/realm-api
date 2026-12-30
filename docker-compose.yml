@@ -128,10 +128,10 @@ services:
         }
         EOF
         fi
-        exec weed server -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json -s3.allowEmptyFolder=true -dir=/data
+        exec weed server -ip.bind=0.0.0.0 -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json -s3.allowEmptyFolder=true -dir=/data
     ports:
-      - "8333:8333"
-      - "9333:9333"
+      # Loopback only. Containers reach storage at realm-seaweedfs:8333.
+      - "127.0.0.1:8333:8333"
     volumes:
       - seaweedfs_data:/data
       - ./config/seaweedfs/s3.json:/config/s3.json:ro
