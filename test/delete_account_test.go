@@ -102,7 +102,7 @@ func TestDeleteAccount(t *testing.T) {
 		for _, u := range []uuid.UUID{gina, hugo} {
 			exec(`INSERT INTO post_comments (post_slug, user_id, content) VALUES ($1, $2, 'hi')`, slug, u)
 			exec(`INSERT INTO post_reactions (post_slug, reaction_type, user_id) VALUES ($1, 'like', $2)`, slug, u)
-			exec(`INSERT INTO pastes (slug, content, user_id) VALUES ($1, 'text', $2)`, uuid.NewString()[:12], u)
+			exec(`INSERT INTO pastes (slug, content, user_id) VALUES ($1, $2, $3)`, uuid.NewString()[:12], slug, u)
 		}
 
 		name := e.username(gina)
@@ -136,7 +136,7 @@ func TestDeleteAccount(t *testing.T) {
 				t.Errorf("%s: another user's rows are gone", table)
 			}
 		}
-		if n := count(`SELECT count(*) FROM pastes WHERE user_id IS NULL AND content = 'text'`); n != 0 {
+		if n := count(`SELECT count(*) FROM pastes WHERE user_id IS NULL AND content = $1`, slug); n != 0 {
 			t.Errorf("%d pastes left without an owner", n)
 		}
 		if fileExists(ginaPicture) {
