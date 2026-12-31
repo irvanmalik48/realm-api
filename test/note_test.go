@@ -20,6 +20,7 @@ import (
 	"github.com/irvanmalik48/realm-api/internal/config"
 	"github.com/irvanmalik48/realm-api/internal/database"
 	"github.com/irvanmalik48/realm-api/internal/model"
+	"github.com/irvanmalik48/realm-api/internal/ratelimit"
 	"github.com/irvanmalik48/realm-api/internal/repository"
 	"github.com/irvanmalik48/realm-api/internal/router"
 	"github.com/irvanmalik48/realm-api/internal/service"
@@ -372,7 +373,7 @@ func TestNotes_QuotaHoldsInParallel(t *testing.T) {
 	const limit = 3
 	var wg sync.WaitGroup
 	for range 12 {
-		wg.Go(func() { _, _ = e.repo.Create(e.ctx, user, &model.Note{Tags: []string{}}, limit) })
+		wg.Go(func() { _, _ = e.repo.Create(e.ctx, user, &model.Note{Tags: []string{}}, repository.NoteLimits{Notes: limit, TextBytes: 100}) })
 	}
 	wg.Wait()
 	_, total, err := e.repo.List(e.ctx, user, model.NoteFilter{Limit: 100})
@@ -384,12 +385,72 @@ func TestNotes_QuotaHoldsInParallel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := e.repo.AddImage(e.ctx, user, file.ID, file.OriginalSize, file.OriginalSize-1); err != repository.ErrNoteQuota {
-		t.Errorf("an image over the limit must be refused, got %v", err)
+	for _, limits := range []repository.NoteLimits{
+		{Images: 1, ImageBytes: file.OriginalSize - 1},
+		{Images: 0, ImageBytes: file.OriginalSize},
+	} {
+		if err := e.repo.AddImage(e.ctx, user, file.ID, file.OriginalSize, limits); err != repository.ErrNoteQuota {
+			t.Errorf("an image over the limit %+v must be refused, got %v", limits, err)
+		}
 	}
 	if err := e.files.Delete(e.ctx, file.ID); err != nil {
 		t.Error(err)
 	}
+}
+
+func TestNotes_TextLimit(t *testing.T) {
+	e := setupNotes(t)
+	user, _ := e.user("text")
+	limits := repository.NoteLimits{Notes: 10, TextBytes: 10}
+	write := func(id uuid.UUID, version int, content string, limits repository.NoteLimits) error {
+		_, err := e.repo.Update(e.ctx, user, id, &model.NoteInput{Content: &content, Version: &version}, limits)
+		return err
+	}
+
+	note, err := e.repo.Create(e.ctx, user, &model.Note{Content: "12345678", Tags: []string{}}, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.repo.Create(e.ctx, user, &model.Note{Content: "123", Tags: []string{}}, limits); err != repository.ErrNoteQuota {
+		t.Errorf("a second note over the limit must be refused, got %v", err)
+	}
+	if err := write(note.ID, 1, "12345678901", limits); err != repository.ErrNoteQuota {
+		t.Errorf("growing over the limit must be refused, got %v", err)
+	}
+	if err := write(note.ID, 1, "1234567890", limits); err != nil {
+		t.Errorf("growing up to the limit: %v", err)
+	}
+	if err := write(note.ID, 2, "123456789", repository.NoteLimits{TextBytes: 5}); err != nil {
+		t.Errorf("a note must be able to shrink above the limit: %v", err)
+	}
+	if err := write(note.ID, 2, "x", limits); err != repository.ErrNoteConflict {
+		t.Errorf("an old version must still conflict, got %v", err)
+	}
+	if err := write(uuid.New(), 1, "x", limits); err != repository.ErrNoteNotFound {
+		t.Errorf("an unknown note must stay unknown, got %v", err)
+	}
+}
+
+// Notes may name what the scan defence answers with a joke, and searches cost more than reads.
+func TestNotes_Search(t *testing.T) {
+	e := setupNotes(t)
+	_, token := e.user("search")
+	e.call(http.MethodPost, "/v1/notes", token, map[string]any{"content": "read up on CVE-2026-109618"}, http.StatusCreated, nil)
+	var list model.NotesListResponse
+	e.call(http.MethodGet, "/v1/notes?q=cve-2026-109618", token, nil, http.StatusOK, &list)
+	if list.Total != 1 {
+		t.Errorf("found %d notes, expected 1", list.Total)
+	}
+
+	status := http.StatusOK
+	for range ratelimit.NoteSearch.Rule.Burst + 1 {
+		resp, _ := e.send(bearer(http.MethodGet, "/v1/notes?q=x", token, nil))
+		status = resp.StatusCode
+	}
+	if status != http.StatusTooManyRequests {
+		t.Errorf("searching without end: got %d", status)
+	}
+	e.call(http.MethodGet, "/v1/notes", token, nil, http.StatusOK, nil)
 }
 
 func TestNotes_Purge(t *testing.T) {
