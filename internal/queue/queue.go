@@ -81,7 +81,39 @@ func (w *PurgePastesWorker) Work(ctx context.Context, _ *river.Job[PurgePastesAr
 	return nil
 }
 
-const purgePastesInterval = 6 * time.Hour
+// PurgeNotesArgs is the periodic job that empties old trash and removes unused note images.
+type PurgeNotesArgs struct{}
+
+// Kind identifies the job kind for River dispatcher.
+func (PurgeNotesArgs) Kind() string { return "purge_notes" }
+
+// NotePurger removes notes and note images whose time is up and reports how many.
+type NotePurger interface {
+	Purge(ctx context.Context) (notes, images int64, err error)
+}
+
+// PurgeNotesWorker removes old trash and unused note images.
+type PurgeNotesWorker struct {
+	river.WorkerDefaults[PurgeNotesArgs]
+	purger NotePurger
+}
+
+// Work executes the purge job.
+func (w *PurgeNotesWorker) Work(ctx context.Context, _ *river.Job[PurgeNotesArgs]) error {
+	if w.purger == nil {
+		return nil
+	}
+	notes, images, err := w.purger.Purge(ctx)
+	if notes > 0 || images > 0 {
+		slog.Info("River: removed old notes", "notes", notes, "images", images)
+	}
+	return err
+}
+
+const (
+	purgePastesInterval = 6 * time.Hour
+	purgeNotesInterval  = 6 * time.Hour
+)
 
 // Queue manages background job execution and enqueueing.
 type Queue interface {
@@ -95,7 +127,7 @@ type riverQueue struct {
 }
 
 // New initializes River background queue, runs migrations, and registers workers.
-func New(ctx context.Context, pool *pgxpool.Pool, processor FileProcessor, purger PastePurger) (Queue, error) {
+func New(ctx context.Context, pool *pgxpool.Pool, processor FileProcessor, purger PastePurger, notes NotePurger) (Queue, error) {
 	if pool == nil {
 		return &noopQueue{}, nil
 	}
@@ -115,6 +147,7 @@ func New(ctx context.Context, pool *pgxpool.Pool, processor FileProcessor, purge
 	workers := river.NewWorkers()
 	river.AddWorker(workers, &ProcessFileWorker{processor: processor})
 	river.AddWorker(workers, &PurgePastesWorker{purger: purger})
+	river.AddWorker(workers, &PurgeNotesWorker{purger: notes})
 
 	// 3. Initialize River Client
 	client, err := river.NewClient(riverpgxv5.New(pool), &river.Config{
@@ -126,6 +159,11 @@ func New(ctx context.Context, pool *pgxpool.Pool, processor FileProcessor, purge
 			river.NewPeriodicJob(
 				river.PeriodicInterval(purgePastesInterval),
 				func() (river.JobArgs, *river.InsertOpts) { return PurgePastesArgs{}, nil },
+				&river.PeriodicJobOpts{RunOnStart: true},
+			),
+			river.NewPeriodicJob(
+				river.PeriodicInterval(purgeNotesInterval),
+				func() (river.JobArgs, *river.InsertOpts) { return PurgeNotesArgs{}, nil },
 				&river.PeriodicJobOpts{RunOnStart: true},
 			),
 		},
