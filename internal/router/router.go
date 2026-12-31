@@ -369,9 +369,10 @@ func New(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *fiber.App {
 	if db != nil {
 		noteHdlr := handler.NewNoteHandler(service.NewNoteService(repository.NewNoteRepository(db), storageSvc))
 		noteRead := limit(tooManyRequests, ratelimit.NoteRead)
+		noteSearch := onlyIf(isNoteSearch, limit("Too many searches. Please slow down.", ratelimit.NoteSearch))
 		noteWrite := limit("Too many changes. Please slow down.", ratelimit.NoteWrite)
 		notesGroup := v1.Group("/notes", requireUser)
-		notesGroup.Get("/", noteRead, noteHdlr.List)
+		notesGroup.Get("/", noteRead, noteSearch, noteHdlr.List)
 		notesGroup.Post("/", noteWrite, noteHdlr.Create)
 		notesGroup.Get("/tags", noteRead, noteHdlr.Tags)
 		notesGroup.Post("/images", uploadLimit, noteHdlr.UploadImage)
