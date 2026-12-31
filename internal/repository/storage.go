@@ -129,7 +129,8 @@ func (r *storageRepository) List(ctx context.Context, limit, offset int, search,
 		offset = 0
 	}
 
-	whereClauses := "WHERE 1=1"
+	// Private files belong to the people who uploaded them, not to whoever manages storage
+	whereClauses := "WHERE is_public"
 	args := []interface{}{}
 	argIdx := 1
 
