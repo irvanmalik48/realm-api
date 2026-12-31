@@ -578,6 +578,27 @@ func TestOIDCTokensOnRESTAndAbilityPermissions(t *testing.T) {
 		t.Fatalf("/v1/auth/me with an OIDC token: %d", got)
 	}
 
+	// Apps of others may know who signed in, but not act as that user.
+	setFirstParty := func(own bool) {
+		if _, err := e.db.Pool.Exec(e.ctx, `UPDATE oidc_clients SET first_party = $2 WHERE id = $1`, e.appID, own); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setFirstParty(false)
+	for _, path := range []string{"/v1/auth/me", "/v1/notes", "/v1/authz/apps"} {
+		if got := call(http.MethodGet, path); got != http.StatusUnauthorized {
+			t.Errorf("%s with the token of a third-party app: %d", path, got)
+		}
+	}
+	userinfo, _ := http.NewRequestWithContext(e.ctx, http.MethodGet, e.issuer+"/oauth2/userinfo", nil)
+	userinfo.Header.Set("Authorization", "Bearer "+tokens.AccessToken)
+	if got, err := http.DefaultClient.Do(userinfo); err != nil || got.StatusCode != http.StatusOK {
+		t.Errorf("userinfo for a third-party app: %v %v", got, err)
+	} else {
+		_ = got.Body.Close()
+	}
+	setFirstParty(true)
+
 	// Upload tokens derived from an OIDC call live as long as its SSO session.
 	req := httptest.NewRequest(http.MethodPost, "/v1/auth/upload-token", nil)
 	req.Header.Set("Authorization", "Bearer "+tokens.AccessToken)
