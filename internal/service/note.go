@@ -21,7 +21,6 @@ import (
 
 // Limits on what one account can store in notes.
 const (
-	maxNotesPerUser      = 5000
 	maxNoteTitleLength   = 200
 	maxNoteContentLength = 200_000
 	maxNoteTags          = 10
@@ -31,14 +30,19 @@ const (
 
 	// MaxNoteImageBytes is the largest picture a note takes.
 	MaxNoteImageBytes = 4 << 20
-	// maxNoteImagesPerUser is what all pictures of one account may add up to.
-	maxNoteImagesPerUser = 500 << 20
 
 	noteTrashRetention = 30 * 24 * time.Hour
 	// unusedImageRetention leaves time to undo an edit that took a picture out of a note.
 	unusedImageRetention = 7 * 24 * time.Hour
 	imagePurgeBatch      = 500
 )
+
+var noteLimits = repository.NoteLimits{
+	Notes:      5000,
+	TextBytes:  50 << 20,
+	Images:     2000,
+	ImageBytes: 500 << 20,
+}
 
 var (
 	ErrNoteText        = errors.New("notes must be valid UTF-8 text")
@@ -183,7 +187,7 @@ func (s *noteService) Create(ctx context.Context, userID uuid.UUID, input *model
 	if input.IsPinned != nil {
 		note.IsPinned = *input.IsPinned
 	}
-	return s.repo.Create(ctx, userID, note, maxNotesPerUser)
+	return s.repo.Create(ctx, userID, note, noteLimits)
 }
 
 func (s *noteService) Update(ctx context.Context, userID, id uuid.UUID, input *model.NoteInput) (*model.Note, error) {
@@ -193,7 +197,7 @@ func (s *noteService) Update(ctx context.Context, userID, id uuid.UUID, input *m
 	if input.Version == nil && (input.Title != nil || input.Content != nil || input.Tags != nil) {
 		return nil, ErrNoteVersion
 	}
-	return s.repo.Update(ctx, userID, id, input)
+	return s.repo.Update(ctx, userID, id, input, noteLimits)
 }
 
 func (s *noteService) Trash(ctx context.Context, userID, id uuid.UUID) error {
@@ -225,7 +229,7 @@ func (s *noteService) AddImage(ctx context.Context, userID uuid.UUID, filename s
 	if err != nil {
 		return nil, err
 	}
-	if err := s.repo.AddImage(ctx, userID, file.ID, file.OriginalSize, maxNoteImagesPerUser); err != nil {
+	if err := s.repo.AddImage(ctx, userID, file.ID, file.OriginalSize, noteLimits); err != nil {
 		if delErr := s.files.Delete(context.WithoutCancel(ctx), file.ID); delErr != nil {
 			slog.Warn("Could not remove refused note image", "file_id", file.ID, "error", delErr)
 		}
