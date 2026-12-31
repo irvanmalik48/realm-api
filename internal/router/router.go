@@ -365,6 +365,23 @@ func New(cfg *config.Config, db *database.DB, deps ...*ServerDeps) *fiber.App {
 	pastesGroup.Get("/:slug/raw", pasteHdlr.GetRawPaste)
 	pastesGroup.Delete("/:slug", middleware.RequireTokenOrUserAuth(tokenSvc, pasetoSvc, adminRepo, tokenLimiter, "pastes:delete"), adminWrite, pasteHdlr.DeletePaste)
 
+	// Private notes of the signed-in user, for realm-notes
+	if db != nil {
+		noteHdlr := handler.NewNoteHandler(service.NewNoteService(repository.NewNoteRepository(db), storageSvc))
+		noteRead := limit(tooManyRequests, ratelimit.NoteRead)
+		noteWrite := limit("Too many changes. Please slow down.", ratelimit.NoteWrite)
+		notesGroup := v1.Group("/notes", requireUser)
+		notesGroup.Get("/", noteRead, noteHdlr.List)
+		notesGroup.Post("/", noteWrite, noteHdlr.Create)
+		notesGroup.Get("/tags", noteRead, noteHdlr.Tags)
+		notesGroup.Post("/images", uploadLimit, noteHdlr.UploadImage)
+		notesGroup.Get("/images/:id", noteRead, noteHdlr.GetImage)
+		notesGroup.Get("/:id", noteRead, noteHdlr.Get)
+		notesGroup.Patch("/:id", noteWrite, noteHdlr.Update)
+		notesGroup.Delete("/:id", noteWrite, noteHdlr.Delete)
+		notesGroup.Post("/:id/restore", noteWrite, noteHdlr.Restore)
+	}
+
 	// Analytics / Page Views endpoints
 	analyticsGroup := v1.Group("/analytics")
 	analyticsGroup.Post("/events", limit(tooManyRequests, ratelimit.Event), analyticsHdlr.TrackEvent)
