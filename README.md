@@ -11,6 +11,7 @@ The core backend service for the Realm platform. It handles user authentication,
 - Posts & Publishing: Full CRUD publishing pipeline with markdown/MDX content, slug-based routing, tag filtering, reading time estimation, and revalidation hooks.
 - Comments & Reactions: Threaded comments, reaction types, administrator moderation, and comment pinning.
 - Encrypted Pastes: Password-protected paste storage with XChaCha20-Poly1305 encryption and Argon2id key derivation.
+- Private Notes: Markdown notes with tags, search, a trash and images that only their owner can open.
 - Analytics & Telemetry: Privacy-focused page view tracking with site filtering, country code resolution via geo headers, and real-time hardware telemetry (CPU load, core clock frequencies, memory, and database connection pool health).
 - Contact Notifications: Contact form processing with honeypot bot defense and optional notification dispatches to Discord, Telegram, or SMTP email.
 - Single Sign-On: OpenID Connect provider for every Realm app (authorization code + PKCE, Ed25519-signed ID tokens, rotating refresh tokens, SSO sessions), with password, Google and GitHub sign-in and 2FA enforced on every path. realm-portal renders the sign-in screens.
@@ -199,6 +200,16 @@ Permissions are CASL raw rules held in roles (`authz_roles`), granted through as
 - `GET /v1/pastes/{slug}/raw`: Fetch raw paste plaintext.
 - `DELETE /v1/pastes/{slug}`: Delete a paste.
 
+### Notes
+
+Every route needs a signed-in user and only reaches that user's own notes.
+
+- `GET|POST /v1/notes`: List (with `q`, `tag` and `trash` filters) or create notes.
+- `GET|PATCH|DELETE /v1/notes/{id}`: Read, change or trash a note (`?permanent=true` deletes a trashed one).
+- `POST /v1/notes/{id}/restore`: Take a note out of the trash.
+- `GET /v1/notes/tags`: Tags in use.
+- `POST /v1/notes/images`, `GET /v1/notes/images/{id}`: Upload and open private images.
+
 ### Analytics
 
 - `POST /v1/analytics/pageview`: Record a page view with site tagging, referrer, and geo country code.
@@ -245,6 +256,7 @@ go run ./cmd/token oidc-client-create -id realm-portal -name "Realm Accounts" -r
 # Register the apps
 go run ./cmd/token oidc-client-create -id realm-hq -name "Realm HQ" -redirect https://hq.irvanma.eu.org/auth/callback -post-logout-redirect https://hq.irvanma.eu.org/auth/signed-out -first-party
 go run ./cmd/token oidc-client-create -id realm-personal-site -name "Realm" -redirect https://irvanma.eu.org/auth/callback -post-logout-redirect https://irvanma.eu.org/ -first-party
+go run ./cmd/token oidc-client-create -id realm-notes -name "Realm Notes" -redirect https://notes.irvanma.eu.org/auth/callback -post-logout-redirect https://notes.irvanma.eu.org/signed-out -first-party
 
 # List, rotate a secret, disable
 go run ./cmd/token oidc-client-list
