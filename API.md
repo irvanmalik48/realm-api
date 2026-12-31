@@ -20,6 +20,7 @@ OpenAPI 3.2.0 compliant specification and route documentation for Realm API.
   - [Contact](#contact)
   - [Storage](#storage)
   - [Pastebin](#pastebin)
+  - [Notes](#notes)
 - [Live OpenAPI 3.2.0 Specification & Documentation](#live-openapi-320-specification--documentation)
 
 ---
@@ -368,7 +369,7 @@ Stores an image and sets it as the caller's profile picture. Unlike `POST /v1/st
 ---
 
 #### `POST /v1/auth/delete-account`
-Permanently deletes the caller's account: profile, uploaded picture, connected accounts, sessions, roles, reactions, pastes, and comments together with the replies to them. This cannot be undone. Superadmins are refused.
+Permanently deletes the caller's account: profile, uploaded picture, connected accounts, sessions, roles, reactions, pastes, notes, and comments together with the replies to them. This cannot be undone. Superadmins are refused.
 
 - **Authentication**: Required.
 - **Request Body**: `username` must repeat the account's username. `password` is required when the account has one; otherwise `code` (a 6-digit authenticator code) is required when 2FA is on.
@@ -781,6 +782,29 @@ Returns raw plaintext with `Content-Type: text/plain; charset=utf-8` and `X-Cont
 
 ### `DELETE /v1/pastes/:slug`
 Deletes a paste by slug. Requires `PasetoAuth` or `ApiTokenAuth` / `ApiTokenHeader` with `pastes:delete` scope.
+
+---
+
+## Notes
+
+Private Markdown notes for realm-notes. Every route needs a signed-in user (PASETO session or OIDC access token) and only reaches that user's own notes; anybody else's answer `404`, like ones that do not exist. No admin permission opens them.
+
+| Endpoint | Description |
+|---|---|
+| `GET /v1/notes?q=&tag=&trash=&limit=&offset=` | List notes, pinned ones first, with the start of their text |
+| `POST /v1/notes` | Create a note (`title`, `content`, `tags`, `is_pinned`, all optional) |
+| `GET /v1/notes/tags` | Tags with how many notes carry them |
+| `GET /v1/notes/{id}` | Read a note |
+| `PATCH /v1/notes/{id}` | Change a note |
+| `DELETE /v1/notes/{id}` | Move it to the trash; with `?permanent=true`, delete a trashed note for good |
+| `POST /v1/notes/{id}/restore` | Take it out of the trash |
+| `POST /v1/notes/images` | Upload an image (`file` form field) |
+| `GET /v1/notes/images/{id}` | Open one of your own images |
+
+- **Versions:** changing the title, content or tags needs the `version` the change is based on. If the note has changed since, the answer is `409` with the code `note_conflict`.
+- **Limits:** 5000 notes per account, 200,000 characters per note, 200 per title, 10 tags of 40 characters. Images are PNG, JPEG, GIF or WebP, up to 4 MB and 4096x4096 pixels each and 500 MB per account. `507` means an account limit is reached.
+- **Cleanup:** a job empties the trash after 30 days, and removes images a week after no note of their owner contains their id any more.
+- **Images** are private files: `/v1/storage`, the file list and presigned links leave them out.
 
 ---
 
