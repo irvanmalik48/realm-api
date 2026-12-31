@@ -802,7 +802,7 @@ Private Markdown notes for realm-notes. Every route needs a signed-in user (PASE
 | `GET /v1/notes/images/{id}` | Open one of your own images |
 
 - **Versions:** changing the title, content or tags needs the `version` the change is based on. If the note has changed since, the answer is `409` with the code `note_conflict`.
-- **Limits:** 5000 notes per account, 200,000 characters per note, 200 per title, 10 tags of 40 characters. Images are PNG, JPEG, GIF or WebP, up to 4 MB and 4096x4096 pixels each and 500 MB per account. `507` means an account limit is reached.
+- **Limits:** 5000 notes and 50 MB of text per account, 200,000 characters per note, 200 per title, 10 tags of 40 characters. Images are PNG, JPEG, GIF or WebP, up to 4 MB and 4096x4096 pixels each and 2000 files or 500 MB per account. Searches (`q`) are limited to 120 a minute. `507` means an account limit is reached.
 - **Cleanup:** a job empties the trash after 30 days, and removes images a week after no note of their owner contains their id any more.
 - **Images** are private files: `/v1/storage`, the file list and presigned links leave them out.
 
@@ -842,6 +842,8 @@ token oidc-client-rotate-secret -id realm-hq
 token oidc-client-disable -id realm-hq
 token oidc-rotate-key
 ```
+
+The API accepts access tokens only of clients created with `-first-party`, because they act as the user everywhere. Other clients can read `/oauth2/userinfo` and nothing else.
 
 ---
 
