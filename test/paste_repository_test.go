@@ -83,7 +83,7 @@ func TestPasteRepositoryIntegration(t *testing.T) {
 			}
 		}
 
-		jobs, err := queue.New(ctx, db.Pool, nil, svc)
+		jobs, err := queue.New(ctx, db.Pool, nil, svc, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
