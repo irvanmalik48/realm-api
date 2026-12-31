@@ -2601,7 +2601,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '507':
-          description: The account holds as many notes as it may (5000)
+          description: The account holds as many notes as it may (5000), or 50 MB of text
           content:
             application/json:
               schema:
@@ -2691,7 +2691,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '507':
-          description: The account's images reached 500 MB
+          description: The account's images reached 500 MB or 2000 files
           content:
             application/json:
               schema:
@@ -2836,6 +2836,12 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
           description: The note changed since that version (code `note_conflict`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '507':
+          description: The account's notes reached 50 MB of text
           content:
             application/json:
               schema:
