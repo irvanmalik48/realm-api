@@ -37,7 +37,8 @@ func requestConfig(uploadLimit int) func(*fasthttp.RequestHeader) fasthttp.Reque
 			switch {
 			case strings.HasSuffix(path, "/stream"):
 				cfg.WriteTimeout = streamTimeout
-			case strings.HasPrefix(path, "/v1/storage/"), strings.HasPrefix(path, "/v1/pastes/"):
+			case strings.HasPrefix(path, "/v1/storage/"), strings.HasPrefix(path, "/v1/pastes/"),
+				strings.HasPrefix(path, "/v1/notes/images/"):
 				cfg.WriteTimeout = transferTimeout
 			}
 			return cfg
@@ -53,6 +54,11 @@ func requestConfig(uploadLimit int) func(*fasthttp.RequestHeader) fasthttp.Reque
 			cfg.MaxRequestBodySize = 22 * megabyte
 		case path == "/v1/storage/image-metadata", path == "/v1/media/image-metadata":
 			cfg.MaxRequestBodySize = 16 * megabyte
+		case path == "/v1/notes/images":
+			cfg.MaxRequestBodySize = 5 * megabyte
+		case strings.HasPrefix(path, "/v1/notes"):
+			// 200,000 characters can take four bytes each, and more as JSON
+			cfg.MaxRequestBodySize = 2 * megabyte
 		case strings.HasPrefix(path, "/v1/posts"):
 			cfg.MaxRequestBodySize = 8 * megabyte
 		default:
