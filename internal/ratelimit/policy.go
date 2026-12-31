@@ -57,6 +57,10 @@ var (
 	Event         = Policy{Name: "event", Rule: Rule{Burst: 300, Per: time.Minute}}
 	ImageMetadata = Policy{Name: "image-metadata", Rule: Rule{Burst: 120, Per: time.Minute}}
 	LastFM        = Policy{Name: "lastfm", Rule: Rule{Burst: 300, Per: time.Minute}}
+	// NoteWrite leaves room for an editor that saves while its user types.
+	NoteWrite = Policy{Name: "note-write", Rule: Rule{Burst: 120, Per: time.Minute}, PerAccount: true}
+	// NoteRead includes the images in notes.
+	NoteRead = Policy{Name: "note-read", Rule: Rule{Burst: 600, Per: time.Minute}, PerAccount: true}
 	// Listing covers reads that search or count whole tables.
 	Listing    = Policy{Name: "listing", Rule: Rule{Burst: 240, Per: time.Minute}}
 	Upload     = Policy{Name: "upload", Rule: Rule{Burst: 60, Per: time.Minute}, PerAccount: true}
