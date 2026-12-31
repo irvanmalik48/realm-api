@@ -93,3 +93,17 @@ func adminLimit(limiter *ratelimit.Limiter) fiber.Handler {
 		return write(c)
 	}
 }
+
+func isNoteSearch(c *fiber.Ctx) bool {
+	return strings.TrimSpace(c.Query("q")) != ""
+}
+
+// onlyIf runs the handler for the requests that applies picks and lets all others pass.
+func onlyIf(applies func(*fiber.Ctx) bool, h fiber.Handler) fiber.Handler {
+	return func(c *fiber.Ctx) error {
+		if applies(c) {
+			return h(c)
+		}
+		return c.Next()
+	}
+}
