@@ -58,6 +58,9 @@ tags:
   - name: Pastebin
     summary: Encrypted Pastebin Service
     description: Text snippet sharing with 7-letter slugs, optional TTL expiration, and Argon2id + XChaCha20-Poly1305 authenticated password encryption.
+  - name: Notes
+    summary: Private Markdown notes
+    description: Notes and their images, which only the account that wrote them can open. Used by realm-notes.
   - name: Single Sign-On
     summary: OpenID Connect provider
     description: Authorization code flow with S256 PKCE for every Realm app, single sign-on sessions, and the login steps realm-portal drives. Enabled when OIDC_ISSUER is set.
@@ -465,7 +468,7 @@ paths:
   /v1/auth/delete-account:
     post:
       summary: Permanently delete the caller's account
-      description: Removes the profile, uploaded picture, connected accounts, sessions, roles, reactions, pastes, and comments together with the replies to them. This cannot be undone.
+      description: Removes the profile, uploaded picture, connected accounts, sessions, roles, reactions, pastes, notes, and comments together with the replies to them. This cannot be undone.
       operationId: deleteAccount
       tags:
         - Authentication
@@ -2510,6 +2513,431 @@ paths:
         '200':
           description: Audit entries, newest first
 
+  /v1/notes:
+    get:
+      summary: List the caller's notes
+      description: Pinned notes come first, then the latest change. The trash is sorted by when notes were deleted.
+      operationId: listNotes
+      tags:
+        - Notes
+      security:
+        - PasetoAuth: []
+        - OIDCAccessToken: []
+      parameters:
+        - name: q
+          in: query
+          required: false
+          description: Text to find in titles and contents
+          schema:
+            type: string
+        - name: tag
+          in: query
+          required: false
+          description: Only notes with this tag
+          schema:
+            type: string
+        - name: trash
+          in: query
+          required: false
+          description: List the trash instead
+          schema:
+            type: boolean
+        - name: limit
+          in: query
+          required: false
+          description: Notes to return (default and most 100)
+          schema:
+            type: integer
+        - name: offset
+          in: query
+          required: false
+          description: Notes to skip
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: A page of notes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotesListResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Too many requests
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    post:
+      summary: Create a note
+      operationId: createNote
+      tags:
+        - Notes
+      security:
+        - PasetoAuth: []
+        - OIDCAccessToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NoteInput'
+      responses:
+        '201':
+          description: The new note
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Note'
+        '400':
+          description: Text that is too long or not valid UTF-8, too many tags, or a missing version
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '507':
+          description: The account holds as many notes as it may (5000)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Too many requests
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /v1/notes/tags:
+    get:
+      summary: List the caller's tags
+      operationId: listNoteTags
+      tags:
+        - Notes
+      security:
+        - PasetoAuth: []
+        - OIDCAccessToken: []
+      responses:
+        '200':
+          description: Tags with how many notes carry them
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NoteTagsResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Too many requests
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /v1/notes/images:
+    post:
+      summary: Upload an image for use in notes
+      description: Only the uploader can open the image. It is removed a week after the last of their notes that contains its id stopped doing so.
+      operationId: uploadNoteImage
+      tags:
+        - Notes
+      security:
+        - PasetoAuth: []
+        - OIDCAccessToken: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - file
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: PNG, JPEG, GIF or WebP image, at most 4 MB and 4096x4096 pixels
+      responses:
+        '201':
+          description: The stored image
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NoteImage'
+        '400':
+          description: Missing file or not a supported image
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: Image larger than 4 MB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '507':
+          description: The account's images reached 500 MB
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Too many requests
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /v1/notes/images/{id}:
+    get:
+      summary: Open one of the caller's note images
+      operationId: getNoteImage
+      tags:
+        - Notes
+      security:
+        - PasetoAuth: []
+        - OIDCAccessToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: The image
+          content:
+            image/*:
+              schema:
+                type: string
+                format: binary
+        '404':
+          description: No such image among the caller's own
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Too many requests
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /v1/notes/{id}:
+    get:
+      summary: Read a note
+      operationId: getNote
+      tags:
+        - Notes
+      security:
+        - PasetoAuth: []
+        - OIDCAccessToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: The note
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Note'
+        '404':
+          description: No such note among the caller's own
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Too many requests
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    patch:
+      summary: Change a note
+      description: Fields left out stay as they are. Changing the title, content or tags needs the version the change is based on.
+      operationId: updateNote
+      tags:
+        - Notes
+      security:
+        - PasetoAuth: []
+        - OIDCAccessToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NoteInput'
+      responses:
+        '200':
+          description: The changed note
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Note'
+        '400':
+          description: Text that is too long or not valid UTF-8, too many tags, or a missing version
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: No such note among the caller's own
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: The note changed since that version (code `note_conflict`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Too many requests
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      summary: Move a note to the trash, or delete it for good
+      description: Notes leave the trash on their own after 30 days.
+      operationId: deleteNote
+      tags:
+        - Notes
+      security:
+        - PasetoAuth: []
+        - OIDCAccessToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: permanent
+          in: query
+          required: false
+          description: Delete a note that is in the trash for good
+          schema:
+            type: boolean
+      responses:
+        '200':
+          description: Done
+        '404':
+          description: No such note among the caller's own
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Too many requests
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /v1/notes/{id}/restore:
+    post:
+      summary: Take a note out of the trash
+      operationId: restoreNote
+      tags:
+        - Notes
+      security:
+        - PasetoAuth: []
+        - OIDCAccessToken: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: The restored note
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Note'
+        '404':
+          description: No such note among the caller's own
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Too many requests
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
 components:
   securitySchemes:
     PasetoAuth:
@@ -4015,6 +4443,124 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/PasteSummary'
+
+    Note:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        content:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        is_pinned:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        deleted_at:
+          type: string
+          format: date-time
+          description: Set while the note is in the trash
+        version:
+          type: integer
+          description: Grows with every change of the title, content or tags
+
+    NoteSummary:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        excerpt:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+        is_pinned:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        deleted_at:
+          type: string
+          format: date-time
+          description: Set while the note is in the trash
+
+    NotesListResponse:
+      type: object
+      properties:
+        total:
+          type: integer
+        notes:
+          type: array
+          items:
+            $ref: '#/components/schemas/NoteSummary'
+
+    NoteInput:
+      type: object
+      properties:
+        title:
+          type: string
+          maxLength: 200
+        content:
+          type: string
+          maxLength: 200000
+          description: Markdown
+        tags:
+          type: array
+          maxItems: 10
+          items:
+            type: string
+            maxLength: 40
+        is_pinned:
+          type: boolean
+        version:
+          type: integer
+          description: The version this change is based on; not used when creating
+
+    NoteTagsResponse:
+      type: object
+      properties:
+        tags:
+          type: array
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+              count:
+                type: integer
+
+    NoteImage:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        url:
+          type: string
+          example: /v1/notes/images/7fa84e72-d7b1-4bb2-b6be-4b95d0ef923b
+        size:
+          type: integer
+        width:
+          type: integer
+        height:
+          type: integer
 
     OIDCTokenResponse:
       type: object
