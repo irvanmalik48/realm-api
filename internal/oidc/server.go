@@ -153,7 +153,9 @@ type AccessTokenInfo struct {
 }
 
 // VerifyAccessToken checks an opaque access token issued by this provider against the
-// database, so revocation and logout take effect immediately.
+// database, so revocation and logout take effect immediately. Whoever holds the token acts
+// as the user on the whole API, so only realm's own apps may use theirs. Others learn who
+// signed in from the userinfo endpoint.
 func (s *Server) VerifyAccessToken(ctx context.Context, raw string) (*AccessTokenInfo, error) {
 	plain, err := s.provider.Crypto().Decrypt(raw)
 	if err != nil {
@@ -169,6 +171,9 @@ func (s *Server) VerifyAccessToken(ctx context.Context, raw string) (*AccessToke
 			return nil, ErrInvalidAccessToken
 		}
 		return nil, err
+	}
+	if !t.firstParty {
+		return nil, ErrInvalidAccessToken
 	}
 	return &AccessTokenInfo{UserID: t.userID, ClientID: t.clientID, Scopes: t.scopes, SessionID: t.sessionID, ExpiresAt: t.expiresAt}, nil
 }
