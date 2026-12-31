@@ -65,8 +65,13 @@ func AbyssDefense() fiber.Handler {
 }
 
 func isCVEProbe(c *fiber.Ctx) bool {
-	// 1. Inspect Path & URL
 	path := c.Path()
+	// People may write about these in their notes and search for them
+	if strings.HasPrefix(strings.ToLower(path), "/v1/notes") {
+		return false
+	}
+
+	// 1. Inspect Path & URL
 	origURL := c.OriginalURL()
 	for _, sig := range cveSignatures {
 		if containsFoldString(path, sig) || containsFoldString(origURL, sig) {
