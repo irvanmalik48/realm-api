@@ -303,6 +303,31 @@ func (db *DB) migrate(ctx context.Context) error {
 	CREATE INDEX IF NOT EXISTS idx_pastes_user_id ON pastes(user_id);
 	CREATE INDEX IF NOT EXISTS idx_pastes_expires_at ON pastes(expires_at) WHERE expires_at IS NOT NULL;
 
+	-- Private Markdown notes; deleted_at marks a note in the trash
+	CREATE TABLE IF NOT EXISTS notes (
+		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+		user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		title VARCHAR(200) NOT NULL DEFAULT '',
+		content TEXT NOT NULL DEFAULT '',
+		tags TEXT[] NOT NULL DEFAULT '{}',
+		is_pinned BOOLEAN NOT NULL DEFAULT false,
+		version INT NOT NULL DEFAULT 1,
+		created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+		updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+		deleted_at TIMESTAMP WITH TIME ZONE
+	);
+	CREATE INDEX IF NOT EXISTS idx_notes_user_id ON notes(user_id, is_pinned DESC, updated_at DESC);
+	CREATE INDEX IF NOT EXISTS idx_notes_deleted_at ON notes(deleted_at) WHERE deleted_at IS NOT NULL;
+
+	-- Who owns a picture used in notes; its file is stored with is_public = false. The row
+	-- outlives a deleted account, so that the purge job finds the file
+	CREATE TABLE IF NOT EXISTS note_images (
+		file_id UUID PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+		user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+		unused_since TIMESTAMP WITH TIME ZONE
+	);
+	CREATE INDEX IF NOT EXISTS idx_note_images_user_id ON note_images(user_id);
+
 	-- Layered RBAC: roles hold ordered CASL raw rules; client_id NULL means a realm-wide role
 	CREATE TABLE IF NOT EXISTS authz_roles (
 		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
