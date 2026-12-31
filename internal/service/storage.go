@@ -30,6 +30,9 @@ const maxPresignExpiry = 7 * 24 * time.Hour
 
 type StorageService interface {
 	Upload(ctx context.Context, filename string, reader io.Reader, explicitContentType string) (*model.FileDTO, error)
+	// UploadPrivate stores a file that the public storage routes and the file list leave
+	// out. The caller decides who may Get it.
+	UploadPrivate(ctx context.Context, filename string, reader io.Reader, explicitContentType string) (*model.FileDTO, error)
 	Get(ctx context.Context, id uuid.UUID) (*model.FileRecord, io.ReadCloser, error)
 	GetAsWebP(ctx context.Context, id uuid.UUID) (*model.FileRecord, io.ReadCloser, error)
 	GetInfo(ctx context.Context, id uuid.UUID) (*model.FileDTO, error)
@@ -81,6 +84,14 @@ func (s *storageService) resolveEngine(record *model.FileRecord) storage.Engine 
 }
 
 func (s *storageService) Upload(ctx context.Context, filename string, reader io.Reader, explicitContentType string) (*model.FileDTO, error) {
+	return s.store(ctx, filename, reader, explicitContentType, true)
+}
+
+func (s *storageService) UploadPrivate(ctx context.Context, filename string, reader io.Reader, explicitContentType string) (*model.FileDTO, error) {
+	return s.store(ctx, filename, reader, explicitContentType, false)
+}
+
+func (s *storageService) store(ctx context.Context, filename string, reader io.Reader, explicitContentType string, public bool) (*model.FileDTO, error) {
 	fileID := uuid.New()
 
 	// Read initial chunk (up to 512 bytes) for accurate MIME type detection
@@ -172,7 +183,7 @@ func (s *storageService) Upload(ctx context.Context, filename string, reader io.
 		Blurhash:             blurhashStr,
 		Width:                width,
 		Height:               height,
-		IsPublic:             true,
+		IsPublic:             public,
 		StorageBackend:       backend,
 		S3Bucket:             s3Bucket,
 		S3Key:                s3Key,
@@ -186,7 +197,8 @@ func (s *storageService) Upload(ctx context.Context, filename string, reader io.
 		}
 	}
 
-	if s.queue != nil && storage.IsImageMime(contentType) {
+	// The job prepares the WebP version that only the public route serves
+	if public && s.queue != nil && storage.IsImageMime(contentType) {
 		if qErr := s.queue.EnqueueProcessFile(ctx, fileID, true); qErr != nil {
 			slog.Warn("Failed to enqueue background file processing job", "file_id", fileID, "error", qErr)
 		}
@@ -297,6 +309,9 @@ func (s *storageService) GetInfo(ctx context.Context, id uuid.UUID) (*model.File
 	record, err := s.repo.GetByID(ctx, id)
 	if err != nil {
 		return nil, err
+	}
+	if !record.IsPublic {
+		return nil, repository.ErrRecordNotFound
 	}
 
 	return s.recordToDTO(record), nil
@@ -421,6 +436,16 @@ func (s *storageService) GeneratePresignedURL(ctx context.Context, id uuid.UUID,
 	s3Eng, ok := s.engine.(storage.S3Engine)
 	if !ok {
 		return "", time.Time{}, errors.New("presigned URLs are only supported on S3 storage backend")
+	}
+
+	if s.repo != nil {
+		record, err := s.repo.GetByID(ctx, id)
+		if err != nil {
+			return "", time.Time{}, err
+		}
+		if !record.IsPublic {
+			return "", time.Time{}, repository.ErrRecordNotFound
+		}
 	}
 
 	// These links work without signing in, so they must not live for ever
