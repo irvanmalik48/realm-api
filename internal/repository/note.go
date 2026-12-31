@@ -23,23 +23,31 @@ var (
 // noteExcerptLength is how many characters of a note its summary shows.
 const noteExcerptLength = 240
 
+// NoteLimits is what one account may store, its trash included.
+type NoteLimits struct {
+	Notes      int
+	TextBytes  int64
+	Images     int
+	ImageBytes int64
+}
+
 // NoteRepository stores notes. Every method that takes a user only ever touches that
 // user's rows, and answers ErrNoteNotFound for anybody else's.
 type NoteRepository interface {
 	List(ctx context.Context, userID uuid.UUID, filter model.NoteFilter) ([]model.NoteSummary, int, error)
 	Tags(ctx context.Context, userID uuid.UUID) ([]model.NoteTag, error)
 	Get(ctx context.Context, userID, id uuid.UUID) (*model.Note, error)
-	// Create stores the note unless the user already has maxNotes, the trash included.
-	Create(ctx context.Context, userID uuid.UUID, note *model.Note, maxNotes int) (*model.Note, error)
-	Update(ctx context.Context, userID, id uuid.UUID, input *model.NoteInput) (*model.Note, error)
+	// Create stores a note unless the account would have more notes or text than allowed.
+	Create(ctx context.Context, userID uuid.UUID, note *model.Note, limits NoteLimits) (*model.Note, error)
+	Update(ctx context.Context, userID, id uuid.UUID, input *model.NoteInput, limits NoteLimits) (*model.Note, error)
 	Trash(ctx context.Context, userID, id uuid.UUID) error
 	Restore(ctx context.Context, userID, id uuid.UUID) (*model.Note, error)
 	// Delete removes a note that is in the trash for good.
 	Delete(ctx context.Context, userID, id uuid.UUID) error
 	DeleteTrashedBefore(ctx context.Context, cutoff time.Time) (int64, error)
 
-	// AddImage records who owns a stored file, unless their images would exceed maxBytes.
-	AddImage(ctx context.Context, userID, fileID uuid.UUID, size, maxBytes int64) error
+	// AddImage records who owns a stored file, unless their images would exceed the limits.
+	AddImage(ctx context.Context, userID, fileID uuid.UUID, size int64, limits NoteLimits) error
 	OwnsImage(ctx context.Context, userID, fileID uuid.UUID) (bool, error)
 	// MarkUnusedImages notes since when an image has not appeared in any note of its owner.
 	MarkUnusedImages(ctx context.Context) error
@@ -139,7 +147,11 @@ func (r *noteRepository) Tags(ctx context.Context, userID uuid.UUID) ([]model.No
 }
 
 func (r *noteRepository) Get(ctx context.Context, userID, id uuid.UUID) (*model.Note, error) {
-	note, err := scanNote(r.db.Pool.QueryRow(ctx, `SELECT `+noteColumns+` FROM notes WHERE id = $1 AND user_id = $2`, id, userID))
+	return r.get(ctx, r.db.Pool, userID, id)
+}
+
+func (r *noteRepository) get(ctx context.Context, db rowQuerier, userID, id uuid.UUID) (*model.Note, error) {
+	note, err := scanNote(db.QueryRow(ctx, `SELECT `+noteColumns+` FROM notes WHERE id = $1 AND user_id = $2`, id, userID))
 	if err != nil && !errors.Is(err, ErrNoteNotFound) {
 		return nil, fmt.Errorf("failed to read note: %w", err)
 	}
@@ -174,10 +186,11 @@ func (r *noteRepository) withinQuota(ctx context.Context, userID uuid.UUID, chec
 	return nil
 }
 
-func (r *noteRepository) Create(ctx context.Context, userID uuid.UUID, note *model.Note, maxNotes int) (*model.Note, error) {
+func (r *noteRepository) Create(ctx context.Context, userID uuid.UUID, note *model.Note, limits NoteLimits) (*model.Note, error) {
 	var created *model.Note
 	err := r.withinQuota(ctx, userID,
-		`SELECT COUNT(*) < $2 FROM notes WHERE user_id = $1`, []any{userID, maxNotes},
+		`SELECT COUNT(*) < $2 AND COALESCE(SUM(octet_length(content)), 0) + $3 <= $4 FROM notes WHERE user_id = $1`,
+		[]any{userID, limits.Notes, len(note.Content), limits.TextBytes},
 		func(tx pgx.Tx) (err error) {
 			created, err = scanNote(tx.QueryRow(ctx, `
 				INSERT INTO notes (user_id, title, content, tags, is_pinned)
@@ -194,11 +207,35 @@ func (r *noteRepository) Create(ctx context.Context, userID uuid.UUID, note *mod
 	return created, nil
 }
 
-func (r *noteRepository) Update(ctx context.Context, userID, id uuid.UUID, input *model.NoteInput) (*model.Note, error) {
+func (r *noteRepository) Update(ctx context.Context, userID, id uuid.UUID, input *model.NoteInput, limits NoteLimits) (*model.Note, error) {
+	if input.Content == nil {
+		return r.update(ctx, r.db.Pool, userID, id, input)
+	}
+	var updated *model.Note
+	// A note may always get shorter, also in an account that is over the limit
+	err := r.withinQuota(ctx, userID, `
+		SELECT COALESCE(SUM(octet_length(content)) FILTER (WHERE id <> $2), 0) + $3 <= $4
+			OR $3 <= COALESCE(MAX(octet_length(content)) FILTER (WHERE id = $2), 0)
+		FROM notes WHERE user_id = $1`, []any{userID, id, len(*input.Content), limits.TextBytes},
+		func(tx pgx.Tx) (err error) {
+			updated, err = r.update(ctx, tx, userID, id, input)
+			return err
+		})
+	if err != nil {
+		return nil, err
+	}
+	return updated, nil
+}
+
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func (r *noteRepository) update(ctx context.Context, db rowQuerier, userID, id uuid.UUID, input *model.NoteInput) (*model.Note, error) {
 	// Pinning alone does not change what is written, so it needs no version and leaves
 	// the date alone
 	edits := input.Title != nil || input.Content != nil || input.Tags != nil
-	note, err := scanNote(r.db.Pool.QueryRow(ctx, `
+	note, err := scanNote(db.QueryRow(ctx, `
 		UPDATE notes SET
 			title = COALESCE($3, title),
 			content = COALESCE($4, content),
@@ -215,7 +252,7 @@ func (r *noteRepository) Update(ctx context.Context, userID, id uuid.UUID, input
 	if !errors.Is(err, ErrNoteNotFound) {
 		return nil, fmt.Errorf("failed to update note: %w", err)
 	}
-	current, err := r.Get(ctx, userID, id)
+	current, err := r.get(ctx, db, userID, id)
 	if err != nil {
 		return nil, err
 	}
@@ -265,10 +302,10 @@ func (r *noteRepository) DeleteTrashedBefore(ctx context.Context, cutoff time.Ti
 	return tag.RowsAffected(), nil
 }
 
-func (r *noteRepository) AddImage(ctx context.Context, userID, fileID uuid.UUID, size, maxBytes int64) error {
+func (r *noteRepository) AddImage(ctx context.Context, userID, fileID uuid.UUID, size int64, limits NoteLimits) error {
 	return r.withinQuota(ctx, userID, `
-		SELECT COALESCE(SUM(f.original_size), 0) + $2 <= $3
-		FROM note_images i JOIN files f ON f.id = i.file_id WHERE i.user_id = $1`, []any{userID, size, maxBytes},
+		SELECT COUNT(*) < $4 AND COALESCE(SUM(f.original_size), 0) + $2 <= $3
+		FROM note_images i JOIN files f ON f.id = i.file_id WHERE i.user_id = $1`, []any{userID, size, limits.ImageBytes, limits.Images},
 		func(tx pgx.Tx) error {
 			if _, err := tx.Exec(ctx, `INSERT INTO note_images (file_id, user_id) VALUES ($1, $2)`, fileID, userID); err != nil {
 				return fmt.Errorf("failed to insert note image: %w", err)
@@ -288,13 +325,15 @@ func (r *noteRepository) OwnsImage(ctx context.Context, userID, fileID uuid.UUID
 }
 
 func (r *noteRepository) MarkUnusedImages(ctx context.Context) error {
+	// Reads every note once, however many images there are
 	_, err := r.db.Pool.Exec(ctx, `
-		WITH usage AS (
-			SELECT i.file_id, EXISTS (
-				SELECT 1 FROM notes n
-				WHERE n.user_id = i.user_id AND strpos(n.content, i.file_id::text) > 0
-			) AS used
-			FROM note_images i
+		WITH shown AS (
+			SELECT DISTINCT n.user_id, lower(match[1])::uuid AS file_id
+			FROM notes n, regexp_matches(n.content, '/images/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})', 'gi') AS match
+			WHERE n.user_id IN (SELECT user_id FROM note_images)
+		), usage AS (
+			SELECT i.file_id, s.file_id IS NOT NULL AS used
+			FROM note_images i LEFT JOIN shown s ON s.user_id = i.user_id AND s.file_id = i.file_id
 		)
 		UPDATE note_images i
 		SET unused_since = CASE WHEN u.used THEN NULL ELSE NOW() END
